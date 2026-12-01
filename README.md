@@ -582,6 +582,52 @@ Checkpointing allows large collection runs to resume without starting over. Coll
 
 Because the full collection is large and Riot API access is rate-limited, reproducing the complete acquisition stage is not necessary simply to review the research implementation.
 
+### Pipeline reliability
+
+The collection scripts use bounded retries for transient Riot API failures:
+
+- Connection errors, HTTP 429 responses, and HTTP 5xx responses are retried up to four times after the initial request.
+- HTTP 429 responses respect Riot's `Retry-After` header, subject to a maximum wait.
+- Permanent client errors are not retried, and HTTP 401 stops the run.
+- API credentials are read from `.env` and are not included in log messages.
+
+Each processed match batch is written to temporary Parquet files and moved into place only after each table write succeeds. A JSON manifest is first marked as in progress, then updated with final row counts and processing status after the writes complete. Manifests are stored under:
+
+```text
+data/parquet/_manifests/
+```
+
+The manifest records the expected match IDs, processed match count, row counts for all four tables, failed match IDs, and timeline gaps or extraction errors. It separates two states:
+
+- `complete`: match metadata was processed for every expected match ID. Batches with match-fetch failures remain eligible for another run.
+- `data_complete`: every processed match also has a successfully extracted timeline. Missing timelines and extraction errors are recorded as data-quality warnings rather than causing all successful matches in the batch to be downloaded again.
+
+Empty tables are represented by a zero row count in the manifest; a Parquet file is not created for an empty table. This avoids treating a valid empty table as a missing batch output.
+
+To process the match IDs in the crawler checkpoint:
+
+```powershell
+py main.py
+```
+
+To validate stored batches, including manifest counts and Parquet row counts:
+
+```powershell
+py -m src.validation.validate_data
+```
+
+For a smoke test, the match checkpoint, Parquet output, and validation report paths can be overridden without touching the main dataset:
+
+- `MEJAI_MATCHES_CHECKPOINT`
+- `MEJAI_PARQUET_DIR`
+- `MEJAI_VALIDATION_DIR`
+
+For example, point these variables to a small checkpoint CSV and separate folders under `data/phase1_test/` before running `py main.py`.
+
+Batches created before manifests were introduced retain the previous four-file check, but their stored match IDs are compared with the current batch before files are skipped. Their completeness cannot be established as precisely as batches with manifests, especially where an empty table or interrupted write may have occurred. Crawler checkpoint rows are written in sorted order, and processed players are removed from the pending queue.
+
+---
+ 
 ### Parquet layer
 
 Processed data is separated into:

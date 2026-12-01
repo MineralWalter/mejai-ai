@@ -3,8 +3,8 @@ import math
 import os
 from pathlib import Path
 import pandas as pd
-PARQUET_DIR = Path('data/parquet')
-REPORT_DIR = Path('data/validation')
+PARQUET_DIR = Path(os.getenv("MEJAI_PARQUET_DIR", "data/parquet"))
+REPORT_DIR = Path(os.getenv("MEJAI_VALIDATION_DIR", "data/validation"))
 REPORT_FILE = REPORT_DIR / 'validation_report.json'
 BATCH_SIZE = 100
 TABLES = ['matches', 'participants', 'snapshots', 'events']
@@ -44,56 +44,163 @@ def load_parquet(table, lane, batch_id):
         log(f'[ERROR] Could not read {table}/{lane}/batch {batch_id}: {e}')
         return None
 
+def get_manifest_batch_ids(lane):
+    directory = PARQUET_DIR / "_manifests"
+    if not directory.exists():
+        return []
+
+    batch_ids = []
+    for file in directory.glob(f"{lane}_part_*.json"):
+        try:
+            batch_ids.append(int(file.stem.split("_part_")[1]))
+        except (IndexError, ValueError):
+            continue
+    return sorted(set(batch_ids))
+
+
 def validate_batches(results):
-    log('\n========== BATCH VALIDATION ==========')
+    log("\n========== BATCH VALIDATION ==========")
     for lane in LANES:
-        log(f'\n--- {lane.upper()} ---')
+        log(f"\n--- {lane.upper()} ---")
         table_batches = {table: get_batch_ids(table, lane) for table in TABLES}
-        all_batches = sorted(set().union(*table_batches.values()))
+        manifest_batches = get_manifest_batch_ids(lane)
+        all_batches = sorted(
+            set().union(*table_batches.values(), set(manifest_batches))
+        )
 
         if not all_batches:
-            results['errors'].append(f'No Parquet batches found for {lane}')
+            results["errors"].append(f"No Parquet batches or manifests found for {lane}")
             continue
+
         expected_batches = list(range(min(all_batches), max(all_batches) + 1))
         missing_batch_numbers = sorted(set(expected_batches) - set(all_batches))
-
         if missing_batch_numbers:
-            message = f'{lane}: missing batch numbers {missing_batch_numbers}'
-            log(f'[ERROR] {message}')
-            results['errors'].append(message)
-        for batch_id in all_batches:
-            missing_tables = []
-            for table in TABLES:
-                if batch_id not in table_batches[table]:
-                    missing_tables.append(table)
-            if missing_tables:
-                message = f'{lane} batch {batch_id:05d}: missing tables: {missing_tables}'
-                log(f'[ERROR] {message}')
-                results['errors'].append(message)
-        for batch_id in all_batches:
-            counts = {}
-            for table in TABLES:
-                df = load_parquet(table, lane, batch_id)
-                if df is not None:
-                    counts[table] = len(df)
+            message = f"{lane}: missing batch numbers {missing_batch_numbers}"
+            log(f"[ERROR] {message}")
+            results["errors"].append(message)
 
-            results['batch_counts'].append({'lane': lane, 'batch_id': batch_id, 'counts': counts})
-            match_count = counts.get('matches')
+        for batch_id in all_batches:
+            manifest_path = PARQUET_DIR / "_manifests" / f"{lane}_part_{batch_id:05d}.json"
+            manifest = None
+
+            if manifest_path.exists():
+                try:
+                    with open(manifest_path, "r", encoding="utf-8") as file:
+                        manifest = json.load(file)
+                except (OSError, json.JSONDecodeError) as exc:
+                    message = f"{lane} batch {batch_id:05d}: unreadable manifest: {exc}"
+                    log(f"[ERROR] {message}")
+                    results["errors"].append(message)
+                    continue
+
+            counts = {}
+            if manifest is not None:
+                if not manifest.get("complete", False):
+                    failed = len(manifest.get("failed_match_ids", []))
+                    message = (
+                        f"{lane} batch {batch_id:05d}: processing incomplete "
+                        f"(failed matches={failed}, status={manifest.get('status', 'unknown')})"
+                    )
+                    log(f"[ERROR] {message}")
+                    results["errors"].append(message)
+                elif not manifest.get("data_complete", True):
+                    missing_timeline = len(manifest.get("timeline_missing_match_ids", []))
+                    timeline_errors = len(manifest.get("timeline_error_match_ids", []))
+                    message = (
+                        f"{lane} batch {batch_id:05d}: processed with timeline gaps "
+                        f"(missing timelines={missing_timeline}, "
+                        f"timeline extraction errors={timeline_errors})"
+                    )
+                    log(f"[WARNING] {message}")
+                    results["warnings"].append(message)
+
+                # A crash may leave only the in-progress marker. Report it
+                # once instead of producing four secondary "missing count"
+                # messages for tables whose writes never completed.
+                if manifest.get("status") == "writing":
+                    results["batch_counts"].append(
+                        {"lane": lane, "batch_id": batch_id, "counts": {}}
+                    )
+                    continue
+
+                expected_counts = manifest.get("row_counts", {})
+                for table in TABLES:
+                    expected_count = expected_counts.get(table)
+                    path = parquet_path(table, lane, batch_id)
+
+                    if expected_count is None:
+                        message = f"{lane} batch {batch_id:05d}: manifest has no row count for {table}"
+                        log(f"[ERROR] {message}")
+                        results["errors"].append(message)
+                        continue
+
+                    if not path.exists():
+                        counts[table] = 0
+                        if expected_count > 0:
+                            message = (
+                                f"{lane} batch {batch_id:05d}: missing {table} file "
+                                f"with {expected_count} expected rows"
+                            )
+                            log(f"[ERROR] {message}")
+                            results["errors"].append(message)
+                        elif expected_count == 0:
+                            log(f"[INFO] {lane} batch {batch_id:05d}: {table} is empty (recorded in manifest)")
+                        continue
+
+                    try:
+                        frame = pd.read_parquet(path)
+                    except Exception as exc:
+                        message = f"{lane} {table} batch {batch_id:05d}: unreadable Parquet: {exc}"
+                        log(f"[ERROR] {message}")
+                        results["errors"].append(message)
+                        continue
+
+                    counts[table] = len(frame)
+                    if len(frame) != expected_count:
+                        message = (
+                            f"{lane} batch {batch_id:05d}: {table} row-count mismatch "
+                            f"(manifest={expected_count}, file={len(frame)})"
+                        )
+                        log(f"[ERROR] {message}")
+                        results["errors"].append(message)
+            else:
+                # Legacy batches predate manifests. A missing table may have
+                # been intentionally empty, so report it as uncertain rather
+                # than treating every missing file as a definite data loss.
+                for table in TABLES:
+                    frame = load_parquet(table, lane, batch_id)
+                    if frame is None:
+                        message = (
+                            f"{lane} batch {batch_id:05d}: legacy batch has no "
+                            f"{table} file; emptiness cannot be verified"
+                        )
+                        log(f"[WARNING] {message}")
+                        results["warnings"].append(message)
+                    else:
+                        counts[table] = len(frame)
+
+            results["batch_counts"].append(
+                {"lane": lane, "batch_id": batch_id, "counts": counts}
+            )
+
+            match_count = counts.get("matches")
             if match_count is None:
                 continue
-
             if match_count == 0:
-                message = f'{lane} batch {batch_id:05d}: ZERO matches'
-                log(f'[ERROR] {message}')
-                results['errors'].append(message)
+                message = f"{lane} batch {batch_id:05d}: ZERO matches"
+                log(f"[ERROR] {message}")
+                results["errors"].append(message)
             elif match_count > BATCH_SIZE:
-                message = f'{lane} batch {batch_id:05d}: {match_count} matches (more than batch size {BATCH_SIZE})'
-                log(f'[ERROR] {message}')
-                results['errors'].append(message)
+                message = (
+                    f"{lane} batch {batch_id:05d}: {match_count} matches "
+                    f"(more than batch size {BATCH_SIZE})"
+                )
+                log(f"[ERROR] {message}")
+                results["errors"].append(message)
             elif match_count < BATCH_SIZE:
-                # The final batch for a region can legitimately be smaller.
-                log(f'[INFO] {lane} batch {batch_id:05d}: {match_count} matches')
+                log(f"[INFO] {lane} batch {batch_id:05d}: {match_count} matches")
 
+ 
 def validate_schema(results):
     log('\n========== SCHEMA VALIDATION ==========')
     for lane in LANES:
