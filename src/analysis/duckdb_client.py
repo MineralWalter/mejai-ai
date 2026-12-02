@@ -3,19 +3,6 @@ import duckdb
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = PROJECT_ROOT / "data"
-DB_PATH = DATA_DIR / "analytics.duckdb"
-
-
-def get_connection():
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    return duckdb.connect(str(DB_PATH))
-
-
-from pathlib import Path
-import duckdb
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DATA_DIR = PROJECT_ROOT / "data"
 PARQUET_DIR = DATA_DIR / "parquet"
 DB_PATH = DATA_DIR / "analytics.duckdb"
 
