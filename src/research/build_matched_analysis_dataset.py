@@ -30,7 +30,7 @@ PRIMARY_UNMATCHED_FILE = V2_MATCHING_DIR / 'mejai_unmatched_primary.csv'
 SENSITIVITY_UNMATCHED_FILE = V2_MATCHING_DIR / 'mejai_unmatched_relaxed.csv'
 SUMMARY_FILE = V2_MATCHING_DIR / 'matching_summary.csv'
 EVENT_FEATURES = ['kills_last_5m', 'deaths_last_5m', 'assists_last_5m']
-DARK_SEAL_FEATURE = 'dark_seal_purchased_before_observation'
+DARK_SEAL_FEATURE = 'dark_seal_owned_before_observation'
 
 def log(message=''):
     print(message)

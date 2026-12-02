@@ -106,12 +106,14 @@ def reconstruct_lifecycles(df):
                 open_purchase = {"timestamp": timestamp}
 
             elif event_type == "ITEM_UNDO":
-                if open_purchase is None:
-                    continue
-
                 before_item_id = getattr(event, "before_item_id", None)
+                after_item_id = getattr(event, "after_item_id", None)
 
+                # Undoing the original purchase removes Mejai.
                 if pd.notna(before_item_id) and int(before_item_id) == MEJAI_ITEM_ID:
+                    if open_purchase is None:
+                        continue
+
                     lifecycles.append(
                         {
                             "match_id": str(match_id),
@@ -123,6 +125,23 @@ def reconstruct_lifecycles(df):
                         }
                     )
                     open_purchase = None
+
+                # Undoing a sale restores the original Mejai purchase episode.
+                elif pd.notna(after_item_id) and int(after_item_id) == MEJAI_ITEM_ID:
+                    if open_purchase is not None or not lifecycles:
+                        continue
+
+                    previous = lifecycles[-1]
+
+                    if (
+                        previous["match_id"] == str(match_id)
+                        and previous["participant_id"] == int(participant_id)
+                        and previous["status"] == "SOLD"
+                    ):
+                        open_purchase = {
+                            "timestamp": int(previous["purchase_timestamp"])
+                        }
+                        lifecycles.pop()
 
             elif event_type == "ITEM_SOLD":
                 if open_purchase is None:

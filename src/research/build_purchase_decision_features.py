@@ -8,7 +8,7 @@ RECENT_WINDOW_MS = 5 * 60 * 1000
 DARK_SEAL_ITEM_ID = 1082
 LOG_EVERY_FILES = 25
 FEATURE_COLUMNS = [
-    "dark_seal_purchased_before_observation",
+    "dark_seal_owned_before_observation",
     "kills_last_5m",
     "deaths_last_5m",
     "assists_last_5m",
@@ -186,90 +186,126 @@ def build_event_index(event_files, relevant_match_ids):
     kills = defaultdict(list)
     deaths = defaultdict(list)
     assists = defaultdict(list)
-    dark_seal_purchases = defaultdict(list)
-    relevant_match_ids = {
-        str(match_id)
-        for match_id in relevant_match_ids
-    }
+    dark_seal_changes = defaultdict(list)
+
+    relevant_match_ids = {str(match_id) for match_id in relevant_match_ids}
+
     columns = [
-        "match_id",
-        "event_type",
-        "timestamp",
-        "participant_id",
-        "killer_id",
-        "victim_id",
-        "assisting_ids",
-        "item_id",
+        "match_id", "event_type", "timestamp", "participant_id",
+        "killer_id", "victim_id", "assisting_ids", "item_id",
+        "before_item_id", "after_item_id",
     ]
 
     retained_rows = 0
+
     for file_number, filepath in enumerate(event_files, start=1):
         try:
-            events = pd.read_parquet(filepath, columns=columns, engine='pyarrow')
+            events = pd.read_parquet(filepath, columns=columns, engine="pyarrow")
         except Exception as error:
-            raise RuntimeError(f'Could not read event file {filepath}: {error}') from error
-        events['match_id'] = events['match_id'].astype(str)
-        events = events[
-            events["match_id"].isin(relevant_match_ids)
-        ]
+            raise RuntimeError(f"Could not read event file {filepath}: {error}") from error
+
+        events["match_id"] = events["match_id"].astype(str)
+        events = events[events["match_id"].isin(relevant_match_ids)]
 
         if events.empty:
             continue
 
-        events["event_type"] = (
-            events["event_type"].astype(str).str.strip().str.upper()
-        )
-
-        events['timestamp'] = pd.to_numeric(events['timestamp'], errors='coerce')
-        events = events.dropna(
-            subset=["match_id", "event_type", "timestamp"]
-        )
-
-        events['timestamp'] = events['timestamp'].astype(int)
+        events["event_type"] = events["event_type"].astype(str).str.strip().str.upper()
+        events["timestamp"] = pd.to_numeric(events["timestamp"], errors="coerce")
+        events = events.dropna(subset=["match_id", "event_type", "timestamp"])
+        events["timestamp"] = events["timestamp"].astype(int)
         retained_rows += len(events)
-        champion_kills = events[
-            events["event_type"] == "CHAMPION_KILL"
-        ]
-        for event in champion_kills.itertuples(index=False):
-            match_id = str(event.match_id)
-            timestamp = int(event.timestamp)
-            if pd.notna(event.killer_id) and int(event.killer_id) > 0:
-                add_timestamp(kills, (match_id, int(event.killer_id)), timestamp)
 
-            if pd.notna(event.victim_id) and int(event.victim_id) > 0:
-                add_timestamp(deaths, (match_id, int(event.victim_id)), timestamp)
+        for event in events[events["event_type"] == "CHAMPION_KILL"].itertuples(index=False):
+            key = (str(event.match_id), int(event.killer_id)) if pd.notna(event.killer_id) else None
+            if key and key[1] > 0:
+                add_timestamp(kills, key, event.timestamp)
+
+            key = (str(event.match_id), int(event.victim_id)) if pd.notna(event.victim_id) else None
+            if key and key[1] > 0:
+                add_timestamp(deaths, key, event.timestamp)
 
             for assist_id in parse_assist_ids(event.assisting_ids):
-                add_timestamp(assists, (match_id, assist_id), timestamp)
-        purchases = events[
-            events["event_type"] == "ITEM_PURCHASED"
+                add_timestamp(assists, (str(event.match_id), assist_id), event.timestamp)
+
+        item_events = events[
+            events["event_type"].isin(["ITEM_PURCHASED", "ITEM_SOLD", "ITEM_UNDO"])
         ]
 
-        for event in purchases.itertuples(index=False):
-            if pd.isna(event.participant_id) or pd.isna(event.item_id):
+        for event in item_events.itertuples(index=False):
+            if pd.isna(event.participant_id):
                 continue
+
             participant_id = int(event.participant_id)
-            if participant_id <= 0 or int(event.item_id) != DARK_SEAL_ITEM_ID:
+            if participant_id <= 0:
                 continue
-            add_timestamp(dark_seal_purchases, (str(event.match_id), participant_id), int(event.timestamp))
+
+            item_id = event.item_id
+            before_id = event.before_item_id
+            after_id = event.after_item_id
+            owned_after = None
+
+            if event.event_type == "ITEM_PURCHASED":
+                if pd.notna(item_id) and int(item_id) == DARK_SEAL_ITEM_ID:
+                    owned_after = True
+
+            elif event.event_type == "ITEM_SOLD":
+                if pd.notna(item_id) and int(item_id) == DARK_SEAL_ITEM_ID:
+                    owned_after = False
+
+            elif event.event_type == "ITEM_UNDO":
+                before_is_dark_seal = pd.notna(before_id) and int(before_id) == DARK_SEAL_ITEM_ID
+                after_is_dark_seal = pd.notna(after_id) and int(after_id) == DARK_SEAL_ITEM_ID
+
+                if before_is_dark_seal and not after_is_dark_seal:
+                    owned_after = False
+                elif after_is_dark_seal and not before_is_dark_seal:
+                    owned_after = True
+
+            if owned_after is not None:
+                key = (str(event.match_id), participant_id)
+                dark_seal_changes[key].append((int(event.timestamp), owned_after))
+
         if file_number % LOG_EVERY_FILES == 0 or file_number == len(event_files):
             log(
                 f"Event files processed: {file_number:,} / {len(event_files):,} | "
                 f"retained rows: {retained_rows:,}"
             )
-    event_index = {'kills': kills, 'deaths': deaths, 'assists': assists, 'dark_seal_purchases': dark_seal_purchases}
-    for mapping in event_index.values():
+
+    for mapping in (kills, deaths, assists):
         for key, timestamps in mapping.items():
-            mapping[key] = np.sort(
-                np.asarray(timestamps, dtype=np.int64)
-            )
-    return event_index
+            mapping[key] = np.sort(np.asarray(timestamps, dtype=np.int64))
+
+    dark_seal_states = {}
+
+    for key, changes in dark_seal_changes.items():
+        changes.sort(key=lambda change: change[0])
+        dark_seal_states[key] = (
+            np.asarray([timestamp for timestamp, _ in changes], dtype=np.int64),
+            np.asarray([owned for _, owned in changes], dtype=bool),
+        )
+
+    return {
+        "kills": kills,
+        "deaths": deaths,
+        "assists": assists,
+        "dark_seal_states": dark_seal_states,
+    }
 
 def get_timestamps(mapping, key):
     return mapping.get(
         key,
         np.empty(0, dtype=np.int64),
     )
+
+def owns_dark_seal_before(changes, observation_timestamp):
+    if changes is None:
+        return 0
+
+    timestamps, ownership_states = changes
+    position = np.searchsorted(timestamps, observation_timestamp, side="left") - 1
+
+    return int(position >= 0 and ownership_states[position])
 
 def count_before(timestamps, observation_timestamp):
     return int(
@@ -310,20 +346,18 @@ def build_features(observations, event_index):
         deaths = get_timestamps(event_index['deaths'], key)
         assists = get_timestamps(event_index['assists'], key)
 
-        dark_seal_purchases = get_timestamps(
-            event_index["dark_seal_purchases"],
-            key,
-        )
+        dark_seal_changes = event_index["dark_seal_states"].get(key)
 
         rows.append(
             {
                 "observation_id": observation.observation_id,
-                "dark_seal_purchased_before_observation": int(
-                    count_before(dark_seal_purchases, observation_timestamp) > 0),
-
-                "kills_last_5m": count_in_recent_window(kills,observation_timestamp,),
-                "deaths_last_5m": count_in_recent_window(deaths,observation_timestamp,),
-                "assists_last_5m": count_in_recent_window(assists,observation_timestamp,),
+                "dark_seal_owned_before_observation": owns_dark_seal_before(
+                    dark_seal_changes,
+                    observation_timestamp,
+                ),
+                "kills_last_5m": count_in_recent_window(kills, observation_timestamp),
+                "deaths_last_5m": count_in_recent_window(deaths, observation_timestamp),
+                "assists_last_5m": count_in_recent_window(assists, observation_timestamp),
             }
         )
         if number % 10000 == 0 or number == len(observations):
