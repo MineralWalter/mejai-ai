@@ -3,7 +3,7 @@ import time
 import requests
 from dotenv import load_dotenv
 from requests.exceptions import RequestException
-from threading import Event
+from threading import Event, Lock
 
 load_dotenv()
 
@@ -16,50 +16,84 @@ HEADERS = {
     "X-Riot-Token": API_KEY
 }
 
+
 REQUEST_DELAY = 1.5
+MAX_TRANSIENT_RETRIES = 5
+RETRY_BASE_DELAY = 5
 
 stop_event = Event()
-
+request_lock = Lock()
 
 def riot_request(url: str, params=None) -> dict | None:
+    retries = 0
 
-    while True:
+    # Shared lock coordinates requests across all regional threads.
+    with request_lock:
+        while not stop_event.is_set():
+            try:
+                r = requests.get(url, headers=HEADERS, params=params, timeout=10)
 
-        if stop_event.is_set():
-            return None
+            except RequestException as e:
+                retries += 1
+                if retries > MAX_TRANSIENT_RETRIES:
+                    print(f"Connection failed after retries: {e}")
+                    return None
 
-        try:
+                wait = min(RETRY_BASE_DELAY * (2 ** (retries - 1)), 60)
+                print(f"Connection error: {e}. Retrying in {wait}s")
 
-            r = requests.get(url,headers=HEADERS,params=params,timeout=10)
+                if stop_event.wait(wait):
+                    return None
+                continue
 
-        except RequestException as e:
+            if r.status_code == 200:
+                try:
+                    data = r.json()
+                except ValueError as e:
+                    print(f"Invalid JSON response: {e}")
+                    stop_event.wait(REQUEST_DELAY)
+                    return None
 
-            print("Connection error:", e)
-            time.sleep(10)
-            continue
+                if stop_event.wait(REQUEST_DELAY):
+                    return None
 
-        if r.status_code == 200:
+                return data
 
-            time.sleep(REQUEST_DELAY)
-            return r.json()
+            elif r.status_code == 401:
+                print("INVALID RIOT API KEY")
+                stop_event.set()
+                return None
 
-        elif r.status_code == 401:
+            elif r.status_code == 429:
+                try:
+                    wait = max(REQUEST_DELAY, float(r.headers.get("Retry-After", 10)))
+                except (TypeError, ValueError):
+                    wait = 10
 
-            print("INVALID RIOT API KEY")
-            stop_event.set()
-            return None
+                print(f"Rate limited. Waiting {wait}s")
 
-        elif r.status_code == 429:
+                if stop_event.wait(wait):
+                    return None
 
-            wait = int(r.headers.get("Retry-After",10))
+            elif 500 <= r.status_code < 600:
+                retries += 1
+                if retries > MAX_TRANSIENT_RETRIES:
+                    print(f"Server error {r.status_code} after retries")
+                    return None
 
-            print(f"Rate limited. Waiting {wait}s")
-            time.sleep(wait)
+                wait = min(RETRY_BASE_DELAY * (2 ** (retries - 1)), 60)
+                print(f"Server error {r.status_code}. Retrying in {wait}s")
 
-        else:
-            print(f"Request failed {r.status_code}: {url}")
-            print(r.text)
-            return None
+                if stop_event.wait(wait):
+                    return None
+
+            else:
+                print(f"Request failed {r.status_code}: {url}")
+                print(r.text)
+                stop_event.wait(REQUEST_DELAY)
+                return None
+
+    return None
 
 def infer_routing(match_id: str) -> str | None:
 
