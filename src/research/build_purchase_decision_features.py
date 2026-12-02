@@ -443,9 +443,9 @@ def validate_outputs(original_cases, original_controls, enriched_cases, enriched
                 raise ValueError(f'Negative value found in {full_column}')
 
     for dataframe, column in [
-        (enriched_cases, "dark_seal_purchased_before_observation"),
-        (enriched_controls, "mejai_dark_seal_purchased_before_observation"),
-        (enriched_controls, "control_dark_seal_purchased_before_observation"),
+        (enriched_cases, "dark_seal_owned_before_observation"),
+        (enriched_controls, "mejai_dark_seal_owned_before_observation"),
+        (enriched_controls, "control_dark_seal_owned_before_observation"),
     ]:
         if not dataframe[column].isin([0, 1]).all():
             raise ValueError(f'{column} contains values other than 0 or 1')

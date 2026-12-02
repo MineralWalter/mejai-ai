@@ -54,9 +54,7 @@ def riot_request(url: str, params=None) -> dict | None:
                     stop_event.wait(REQUEST_DELAY)
                     return None
 
-                if stop_event.wait(REQUEST_DELAY):
-                    return None
-
+                stop_event.wait(REQUEST_DELAY)
                 return data
 
             elif r.status_code == 401:

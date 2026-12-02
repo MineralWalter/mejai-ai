@@ -251,7 +251,7 @@ def worker(routing, player_queue):
         # Validate match-list response
 
         try:
-            match_ids = r.json()
+            match_ids = r
 
             if not isinstance(match_ids,list):
                 raise ValueError("Match response is not a list")
@@ -316,7 +316,7 @@ def worker(routing, player_queue):
             # Validate match details
 
             try:
-                data = detail.json()
+                data = detail
                 participants = data["metadata"]["participants"]
 
                 if not isinstance(participants,list) or not participants:
