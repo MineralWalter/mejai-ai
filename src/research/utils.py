@@ -67,23 +67,20 @@ def get_valid_match_ids(lane=None):
 
 def determine_lane(match_id):
     """
-    Determine the dataset region from the League match ID prefix.
+    Determine the storage region from a Riot Match-V5 match ID.
 
-    Returns:
-        "sea"
-        "asia"
-        "europe"
-        "americas"
-        None
+    Keep this mapping aligned with the collection pipeline's supported
+    platform prefixes.
     """
     match_id = str(match_id).upper()
-    if match_id.startswith(("VN", "SG", "TH", "PH", "ID", "MY")):
+
+    if match_id.startswith(("VN2_", "SG2_", "TW2_", "OC1_", "PH2_", "TH2_")):
         return "sea"
-    if match_id.startswith(("KR", "JP", "TW", "HK")):
+    if match_id.startswith(("KR_", "JP1_")):
         return "asia"
-    if match_id.startswith(("EUW", "EUN", "TR", "RU")):
+    if match_id.startswith(("EUW1_", "EUN1_", "TR1_", "RU_")):
         return "europe"
-    if match_id.startswith(("NA", "BR", "LA1", "LA2", "OC")):
+    if match_id.startswith(("NA1_", "BR1_", "LA1_", "LA2_")):
         return "americas"
     return None
 
