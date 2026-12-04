@@ -185,11 +185,17 @@ def run_region(routing_region, batch_size=BATCH_SIZE):
         # Allocate the next unused Parquet batch.
         batch_id = next_match_data_batch_id(routing_region)
 
+        check_existing = any(
+            job["attempt_count"] > 1
+            for job, _ in successful
+        )
+
         save_match_data_batch(
             matches=matches,
             participants=participants,
             batch_id=batch_id,
             lane=routing_region,
+            check_existing=check_existing,
         )
 
     except Exception as exc:
