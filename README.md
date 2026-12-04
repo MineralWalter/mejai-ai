@@ -4,7 +4,7 @@ This project looks at whether **Mejai's Soulstealer** is only bought in games wh
 
 It started as a League of Legends research project and has since grown to include the collection pipeline behind the analysis. The repository contains the Riot API workers, Parquet datasets, PostgreSQL job tracking, DuckDB queries, purchase-lifecycle reconstruction, feature engineering and matched analysis. I also use a small local language model to choose a limited number of follow-up analyses. The calculations themselves are handled in Python.
 
-The main analysis uses a defined historical match cohort. Matches collected during later pipeline tests are not automatically included in that cohort.
+The research results documented here use an eligible cohort of 80,821 matches. The match manifest is generated locally and is not tracked in Git. The current manifest builder checks queue, match completion, participant structure and timeline coverage, but it does not enforce a historical date or patch cutoff. Rebuilding it after collecting more matches can therefore change the cohort; the intended cohort boundary must be applied before rebuilding it.
 
 > **Important:** this is an observational study. Reported differences are associations within matched comparisons and should not be interpreted as causal effects of purchasing Mejai's Soulstealer.
 
@@ -83,13 +83,36 @@ The collection pipeline and the research dataset serve different purposes. A mat
 
 | Stage | Count |
 | --- | ---: |
-| Total collected matches | 80,824 |
+| Matches in the original collection manifest | 80,824 |
 | Eligible valid matches | 80,821 |
 | Reconstructed Mejai purchase events | 34,251 |
 | Reconstructed purchase lifecycles | 26,350 |
 | Primary eligible Mejai purchases | 25,416 |
 
 The collection targeted **high-MMR Ranked Solo/Duo** games from Vietnam, EU West, North America and Korea. It started with seed accounts in each region, then used players found in collected matches to discover further matches. The crawler kept checkpointed state so collection could resume without starting over.
+
+### Match period and patch coverage
+
+The 80,821 eligible matches in the existing research cohort were played between **5 January 2025 and 31 July 2026 (UTC)**.
+
+The Riot Match API `game_version` values represented in the cohort are:
+
+- `14.24.x`
+- `15.6.x`, `15.8.x`, and `15.10.x` to `15.20.x`
+- `15.22.x` to `15.24.x`
+- `16.1.x` to `16.15.x`
+
+These are the version prefixes returned in the match data. Since Riot moved to year-based public patch labels in 2025, the API's `15.x` and `16.x` prefixes correspond to the public `25.x` and `26.x` patch lines.
+
+The date range crosses several Ranked periods:
+
+- **5–6 January 2025:** four matches from the final days of the 2024 Ranked year.
+- **9 January 2025 – 7 January 2026:** the 2025 Ranked year, covering Seasons 1, 2 and 3.
+- **8 January – 31 July 2026:** the 2026 Ranked year, covering Seasons 1 and 2 and the first days of Season 3.
+
+These boundaries follow Riot's regional server schedules. Match timestamps are stored in UTC, so games close to a season transition may fall on an adjacent UTC date. See Riot's [2024 Ranked year end and 2025 Season 1 start](https://support.riotgames.com/en-us/league-of-legends/gameplay/end-of-season-2024-split-3), [2025 Season 2 schedule](https://www.leagueoflegends.com/en-au/news/game-updates/patch-25-09-notes/), [2025 Season 3 schedule](https://www.leagueoflegends.com/en-sg/news/game-updates/patch-25-16-notes/), [2026 Season 1 start](https://www.leagueoflegends.com/en-us/news/game-updates/patch-26-1-notes/), and [2026 Season 3 start](https://www.leagueoflegends.com/en-gb/news/game-updates/league-of-legends-patch-26-14-notes/).
+
+The cohort is not evenly distributed over this period: **74,911 of the 80,821 eligible matches (92.7%) were played in July 2026**. The remaining 5,910 matches are spread across January 2025 to June 2026. This is a broad multi-season collection, but it is heavily weighted toward the final month.
 
 ### Purchase lifecycle reconstruction
 
@@ -491,7 +514,15 @@ The strict primary design matches **82.59%** of eligible cases. Unmatched cases 
 
 ### High-MMR collection strategy
 
-The collection focused on high-MMR Ranked Solo/Duo games. The results may not apply in the same way to lower ranks, other queues, coordinated teams, or professional play.
+The collection began from seed accounts selected for high MMR and expanded through players found in their matches. The match records do not include each player's rank at the time of every game, so the rank of every included match cannot be independently verified. The results should not be read as a fully rank-verified high-MMR sample. They may also not apply in the same way to lower ranks, other queues, coordinated teams, or professional play.
+
+### Time period and patch coverage
+
+The cohort pools matches across the end of the 2024 Ranked year, all three seasons of the 2025 Ranked year, and the first part of the 2026 Ranked year. It includes API `game_version` prefixes from `14.24` through `16.15`, with gaps in the represented 2025 patch versions.
+
+The study pools this period to examine purchase decisions in comparable pre-purchase game states. That assumes the broad purchase context is comparable enough to analyse together. The study does not separately test whether Mejai's balance, champion balance, map or game systems, or player behaviour changed meaningfully between patches and seasons. The pooled findings should therefore not be treated as evidence that the association was the same in every patch or season.
+
+The sample is also heavily concentrated in July 2026: 74,911 of 80,821 eligible matches (92.7%) were played in that month. The headline result is consequently driven mainly by matches from that period, not by an even contribution from every season.
 
 ### Exploratory subgroup selection
 
@@ -856,11 +887,11 @@ Overall deterministic matched outcome result.
 
 Deterministic subgroup summaries by team state, player state, purchase timing, and descriptive lifecycle status.
 
+### Local AI audit trace
+
+The bounded AI analyst writes `analyst_trace.json` and its exploratory memo under `data/analysis/generalized_outcome/ai_exploration/` during local runs. These generated files are not tracked by Git. The trace records the model's choices and reasons alongside the deterministic results calculated by Python.
+
 ### `reports/exploratory/`
-
-#### `analyst_trace.json`
-
-Audit trail of the bounded AI-guided exploratory path.
 
 #### `step_1_team_state_by_purchase_time_group.csv`
 
