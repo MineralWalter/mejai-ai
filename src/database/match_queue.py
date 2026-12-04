@@ -15,24 +15,7 @@ DEFAULT_RETRY_DELAY_SECONDS = 60
 
 
 TASKS = {
-    "expansion": {
-        "table": "matches",
-        "status": "expansion_status",
-        "attempts": "expansion_attempts",
-        "next_attempt": "next_expansion_at",
-        "last_attempt": "last_expansion_attempt_at",
-        "lease_token": "expansion_lease_token",
-        "lease_expires": "expansion_lease_expires_at",
-        "completed_at": "expansion_completed_at",
-        "last_error": "last_expansion_error",
-        "join": "",
-        "region_expr": "t.routing_region",
-        "region_return": "t.routing_region",
-        "order_expr": "t.discovered_at",
-        "region_required": True,
-    },
     "match_data": {
-        "table": "match_processing",
         "status": "match_data_status",
         "attempts": "match_data_attempts",
         "next_attempt": "next_match_data_at",
@@ -41,14 +24,8 @@ TASKS = {
         "lease_expires": "match_data_lease_expires_at",
         "completed_at": "match_data_completed_at",
         "last_error": "match_data_last_error",
-        "join": "JOIN matches AS m ON m.match_id = t.match_id",
-        "region_expr": "m.routing_region",
-        "region_return": "(SELECT m.routing_region FROM matches AS m WHERE m.match_id = t.match_id)",
-        "order_expr": "m.discovered_at",
-        "region_required": False,
     },
     "timeline": {
-        "table": "match_processing",
         "status": "timeline_status",
         "attempts": "timeline_attempts",
         "next_attempt": "next_timeline_at",
@@ -57,11 +34,6 @@ TASKS = {
         "lease_expires": "timeline_lease_expires_at",
         "completed_at": "timeline_completed_at",
         "last_error": "timeline_last_error",
-        "join": "JOIN matches AS m ON m.match_id = t.match_id",
-        "region_expr": "m.routing_region",
-        "region_return": "(SELECT m.routing_region FROM matches AS m WHERE m.match_id = t.match_id)",
-        "order_expr": "m.discovered_at",
-        "region_required": False,
     },
 }
 
@@ -113,46 +85,36 @@ def _claim_task(
     _validate_positive_integer(lease_seconds, "lease_seconds")
     _validate_positive_integer(max_attempts, "max_attempts")
 
-    if config["region_required"] and routing_region is None:
-        raise ValueError(f"{task_name} requires a routing_region")
-
     if routing_region is not None:
         _validate_region(routing_region)
-
-    table = config["table"]
-    status = config["status"]
-    attempts = config["attempts"]
-    next_attempt = config["next_attempt"]
-    lease_expires = config["lease_expires"]
-    lease_token = config["lease_token"]
-    last_attempt = config["last_attempt"]
-    last_error = config["last_error"]
 
     region_filter = ""
     region_params = []
 
-    if routing_region is not None:
-        region_filter = f"AND {config['region_expr']} = %s"
-        region_params.append(routing_region)
-
-    # The cleanup UPDATE cannot directly use the join from the claim query.
-    # Use EXISTS for metadata/timeline jobs, which belong to match_processing.
     cleanup_region_filter = ""
     cleanup_params = [max_attempts, max_attempts]
 
     if routing_region is not None:
-        if task_name == "expansion":
-            cleanup_region_filter = "AND t.routing_region = %s"
-        else:
-            cleanup_region_filter = """
-                AND EXISTS (
-                    SELECT 1
-                    FROM matches AS m
-                    WHERE m.match_id = t.match_id
-                      AND m.routing_region = %s
-                )
-            """
+        region_filter = "AND m.routing_region = %s"
+        region_params.append(routing_region)
+
+        cleanup_region_filter = """
+            AND EXISTS (
+                SELECT 1
+                FROM matches AS m
+                WHERE m.match_id = t.match_id
+                  AND m.routing_region = %s
+            )
+        """
         cleanup_params.append(routing_region)
+
+    status = config["status"]
+    attempts = config["attempts"]
+    next_attempt = config["next_attempt"]
+    last_attempt = config["last_attempt"]
+    lease_token = config["lease_token"]
+    lease_expires = config["lease_expires"]
+    last_error = config["last_error"]
 
     with get_connection() as connection:
         with connection.cursor(row_factory=dict_row) as cursor:
@@ -160,7 +122,7 @@ def _claim_task(
             # Mark exhausted jobs as failed within the selected region.
             cursor.execute(
                 f"""
-                UPDATE {table} AS t
+                UPDATE match_processing AS t
                 SET
                     {status} = 'failed',
                     {lease_token} = NULL,
@@ -182,13 +144,13 @@ def _claim_task(
                 tuple(cleanup_params),
             )
 
-            # Claim one eligible job without blocking other workers.
+            # Claim one eligible match without blocking other workers.
             cursor.execute(
                 f"""
                 WITH candidate AS (
                     SELECT t.match_id
-                    FROM {table} AS t
-                    {config['join']}
+                    FROM match_processing AS t
+                    JOIN matches AS m ON m.match_id = t.match_id
                     WHERE t.{attempts} < %s
                       AND (
                           (
@@ -207,12 +169,12 @@ def _claim_task(
                                 THEN t.{next_attempt}
                             ELSE t.{lease_expires}
                         END,
-                        {config['order_expr']},
+                        m.discovered_at,
                         t.match_id
                     FOR UPDATE OF t SKIP LOCKED
                     LIMIT 1
                 )
-                UPDATE {table} AS t
+                UPDATE match_processing AS t
                 SET
                     {status} = 'in_progress',
                     {attempts} = t.{attempts} + 1,
@@ -225,7 +187,11 @@ def _claim_task(
                 WHERE t.match_id = c.match_id
                 RETURNING
                     t.match_id,
-                    {config['region_return']} AS routing_region,
+                    (
+                        SELECT m.routing_region
+                        FROM matches AS m
+                        WHERE m.match_id = t.match_id
+                    ) AS routing_region,
                     t.{status} AS status,
                     t.{attempts} AS attempt_count,
                     t.{lease_token} AS lease_token,
@@ -252,7 +218,7 @@ def _complete_task(
         with connection.cursor() as cursor:
             cursor.execute(
                 f"""
-                UPDATE {config['table']}
+                UPDATE match_processing
                 SET
                     {config['status']} = 'completed',
                     {config['completed_at']} = CURRENT_TIMESTAMP,
@@ -293,7 +259,7 @@ def _fail_task(
         with connection.cursor() as cursor:
             cursor.execute(
                 f"""
-                UPDATE {config['table']}
+                UPDATE match_processing
                 SET
                     {config['status']} = CASE
                         WHEN {config['attempts']} >= %s THEN 'failed'
@@ -341,7 +307,7 @@ def _renew_task_lease(
         with connection.cursor() as cursor:
             cursor.execute(
                 f"""
-                UPDATE {config['table']}
+                UPDATE match_processing
                 SET {config['lease_expires']} =
                     CURRENT_TIMESTAMP + (%s * INTERVAL '1 second')
                 WHERE match_id = %s
@@ -352,42 +318,6 @@ def _renew_task_lease(
                 (lease_seconds, match_id, token),
             )
             return cursor.rowcount == 1
-
-
-# Match expansion queue
-
-def claim_match_expansion(
-    routing_region: str,
-    lease_seconds: int = DEFAULT_LEASE_SECONDS,
-    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
-) -> dict[str, Any] | None:
-    _validate_region(routing_region)
-    return _claim_task("expansion", routing_region, lease_seconds, max_attempts)
-
-
-def complete_match_expansion(match_id: str, lease_token: UUID | str) -> bool:
-    return _complete_task("expansion", match_id, lease_token)
-
-
-def fail_match_expansion(
-    match_id: str,
-    lease_token: UUID | str,
-    error: str,
-    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
-    retry_delay_seconds: int = DEFAULT_RETRY_DELAY_SECONDS,
-) -> bool:
-    return _fail_task(
-        "expansion", match_id, lease_token, error,
-        max_attempts, retry_delay_seconds,
-    )
-
-
-def renew_match_expansion_lease(
-    match_id: str,
-    lease_token: UUID | str,
-    lease_seconds: int = DEFAULT_LEASE_SECONDS,
-) -> bool:
-    return _renew_task_lease("expansion", match_id, lease_token, lease_seconds)
 
 
 # Match metadata processing queue

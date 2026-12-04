@@ -109,6 +109,52 @@ def infer_routing(match_id: str) -> str | None:
 
     return None
 
+
+def get_match_ids(
+    puuid: str,
+    routing_region: str,
+    queue_id: int = 420,
+    count: int = 20,
+) -> list[str] | None:
+    """Retrieve match IDs for one player in a routing region."""
+
+    valid_regions = {"sea", "asia", "europe", "americas"}
+
+    if not isinstance(puuid, str) or not puuid.strip():
+        raise ValueError("puuid must be a non-empty string")
+
+    if routing_region not in valid_regions:
+        raise ValueError(f"Invalid routing region: {routing_region}")
+
+    if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+        raise ValueError("count must be a positive integer")
+
+    if not isinstance(queue_id, int) or isinstance(queue_id, bool):
+        raise ValueError("queue_id must be an integer")
+
+    url = (
+        f"https://{routing_region}.api.riotgames.com/"
+        f"lol/match/v5/matches/by-puuid/{puuid}/ids"
+    )
+
+    result = riot_request(
+        url,
+        params={"queue": queue_id, "count": count},
+    )
+
+    if result is None:
+        return None
+
+    if not isinstance(result, list) or not all(
+        isinstance(match_id, str) and match_id
+        for match_id in result
+    ):
+        print(f"Invalid match-list response for {puuid[:8]}")
+        return None
+
+    return result
+
+
 def get_match(match_id: str) -> dict | None:
 
     routing = infer_routing(match_id)

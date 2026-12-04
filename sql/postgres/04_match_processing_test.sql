@@ -1,67 +1,23 @@
 
 BEGIN;
 
--- Create test match and processing record.
+-- Create a synthetic match and its two processing jobs.
 INSERT INTO matches (match_id, routing_region)
-VALUES ('KR_SCHEMA_TEST_001', 'asia')
-ON CONFLICT (match_id) DO NOTHING;
+VALUES ('KR_SCHEMA_TEST_001', 'asia');
 
 INSERT INTO match_processing (match_id)
-VALUES ('KR_SCHEMA_TEST_001')
-ON CONFLICT (match_id) DO NOTHING;
+VALUES ('KR_SCHEMA_TEST_001');
 
 
 DO $$
 DECLARE
     test_match_id TEXT := 'KR_SCHEMA_TEST_001';
-    expansion_token UUID;
     match_data_token UUID;
     timeline_token UUID;
     updated_rows INTEGER;
 BEGIN
 
-    -- 1. Claim match expansion.
-    WITH candidate AS (
-        SELECT match_id
-        FROM matches
-        WHERE match_id = test_match_id
-          AND expansion_status = 'pending'
-          AND next_expansion_at <= CURRENT_TIMESTAMP
-        FOR UPDATE SKIP LOCKED
-        LIMIT 1
-    )
-    UPDATE matches m
-    SET expansion_status = 'in_progress',
-        expansion_attempts = expansion_attempts + 1,
-        last_expansion_attempt_at = CURRENT_TIMESTAMP,
-        expansion_lease_token = gen_random_uuid(),
-        expansion_lease_expires_at = CURRENT_TIMESTAMP + INTERVAL '5 minutes'
-    FROM candidate c
-    WHERE m.match_id = c.match_id
-    RETURNING m.expansion_lease_token INTO expansion_token;
-
-    IF expansion_token IS NULL THEN
-        RAISE EXCEPTION 'Could not claim expansion';
-    END IF;
-
-
-    -- Complete expansion.
-    UPDATE matches
-    SET expansion_status = 'completed',
-        expansion_completed_at = CURRENT_TIMESTAMP,
-        expansion_lease_token = NULL,
-        expansion_lease_expires_at = NULL
-    WHERE match_id = test_match_id
-      AND expansion_lease_token = expansion_token;
-
-    GET DIAGNOSTICS updated_rows = ROW_COUNT;
-
-    IF updated_rows <> 1 THEN
-        RAISE EXCEPTION 'Expansion completion failed';
-    END IF;
-
-
-    -- 2. Claim match metadata processing.
+    -- 1. Claim match metadata processing.
     WITH candidate AS (
         SELECT match_id
         FROM match_processing
@@ -72,11 +28,13 @@ BEGIN
         LIMIT 1
     )
     UPDATE match_processing mp
-    SET match_data_status = 'in_progress',
+    SET
+        match_data_status = 'in_progress',
         match_data_attempts = match_data_attempts + 1,
         match_data_last_attempt_at = CURRENT_TIMESTAMP,
         match_data_lease_token = gen_random_uuid(),
-        match_data_lease_expires_at = CURRENT_TIMESTAMP + INTERVAL '5 minutes'
+        match_data_lease_expires_at =
+            CURRENT_TIMESTAMP + INTERVAL '5 minutes'
     FROM candidate c
     WHERE mp.match_id = c.match_id
     RETURNING mp.match_data_lease_token INTO match_data_token;
@@ -86,7 +44,7 @@ BEGIN
     END IF;
 
 
-    -- 3. Claim timeline independently.
+    -- 2. Claim timeline independently.
     WITH candidate AS (
         SELECT match_id
         FROM match_processing
@@ -97,11 +55,13 @@ BEGIN
         LIMIT 1
     )
     UPDATE match_processing mp
-    SET timeline_status = 'in_progress',
+    SET
+        timeline_status = 'in_progress',
         timeline_attempts = timeline_attempts + 1,
         timeline_last_attempt_at = CURRENT_TIMESTAMP,
         timeline_lease_token = gen_random_uuid(),
-        timeline_lease_expires_at = CURRENT_TIMESTAMP + INTERVAL '5 minutes'
+        timeline_lease_expires_at =
+            CURRENT_TIMESTAMP + INTERVAL '5 minutes'
     FROM candidate c
     WHERE mp.match_id = c.match_id
     RETURNING mp.timeline_lease_token INTO timeline_token;
@@ -111,9 +71,10 @@ BEGIN
     END IF;
 
 
-    -- Complete metadata processing.
+    -- 3. Complete metadata processing.
     UPDATE match_processing
-    SET match_data_status = 'completed',
+    SET
+        match_data_status = 'completed',
         match_data_completed_at = CURRENT_TIMESTAMP,
         match_data_lease_token = NULL,
         match_data_lease_expires_at = NULL
@@ -127,7 +88,7 @@ BEGIN
     END IF;
 
 
-    -- Confirm timeline remains independently in progress.
+    -- 4. Confirm timeline remains independently in progress.
     IF NOT EXISTS (
         SELECT 1
         FROM match_processing
@@ -139,9 +100,10 @@ BEGIN
     END IF;
 
 
-    -- Complete timeline processing.
+    -- 5. Complete timeline processing.
     UPDATE match_processing
-    SET timeline_status = 'completed',
+    SET
+        timeline_status = 'completed',
         timeline_completed_at = CURRENT_TIMESTAMP,
         timeline_lease_token = NULL,
         timeline_lease_expires_at = NULL
@@ -154,17 +116,15 @@ BEGIN
         RAISE EXCEPTION 'Timeline completion failed';
     END IF;
 
-    RAISE NOTICE 'All match processing stages completed successfully';
+    RAISE NOTICE 'Both match processing stages completed successfully';
 
 END $$;
 
 
 SELECT
     m.match_id,
-    m.expansion_status,
     mp.match_data_status,
     mp.timeline_status,
-    m.expansion_attempts,
     mp.match_data_attempts,
     mp.timeline_attempts
 FROM matches m

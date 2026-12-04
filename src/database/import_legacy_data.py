@@ -363,7 +363,7 @@ def import_into_postgres(players, player_regions, match_regions,
     ]
 
     match_rows = [
-        (match_id, region, "legacy_unknown")
+        (match_id, region)
         for match_id, region in sorted(match_regions.items())
     ]
 
@@ -421,10 +421,9 @@ def import_into_postgres(players, player_regions, match_regions,
                 """
                 INSERT INTO matches (
                     match_id,
-                    routing_region,
-                    expansion_status
+                    routing_region
                 )
-                VALUES (%s, %s, %s)
+                VALUES (%s, %s)
                 ON CONFLICT (match_id) DO NOTHING
                 """,
                 match_rows,
@@ -570,7 +569,6 @@ def main():
 
     print("\nHistorical status policy:")
     print("Player-region crawl: legacy_unknown")
-    print("Match expansion: legacy_unknown")
     print("Match metadata: completed")
     print("Timeline: completed where both outputs exist; otherwise legacy_unknown")
 
