@@ -1,7 +1,7 @@
-
+import pyarrow as pa
+import pyarrow.parquet as pq
 import os
 import re
-import pyarrow.parquet as pq
 import pandas as pd
 
 
@@ -10,7 +10,25 @@ DATA_DIR = "data/parquet"
 FOLDERS = ["matches", "participants", "snapshots", "events"]
 
 VALID_LANES = {"americas", "asia", "europe", "sea"}
-
+EVENT_SCHEMA = pa.schema([
+    ("match_id", pa.string()),
+    ("timestamp", pa.int64()),
+    ("event_type", pa.string()),
+    ("position_x", pa.float64()),
+    ("position_y", pa.float64()),
+    ("participant_id", pa.float64()),
+    ("item_id", pa.float64()),
+    ("before_item_id", pa.float64()),
+    ("after_item_id", pa.float64()),
+    ("killer_id", pa.float64()),
+    ("victim_id", pa.float64()),
+    ("assisting_ids", pa.list_(pa.int64())),
+    ("monster_type", pa.string()),
+    ("monster_sub_type", pa.string()),
+    ("building_type", pa.string()),
+    ("lane_type", pa.string()),
+    ("team_id", pa.float64()),
+])
 
 def ensure_data_dir():
     """Create Parquet output folders if missing."""
@@ -98,12 +116,13 @@ def _rows_not_already_saved(rows, existing_ids):
         if row["match_id"] not in existing_ids
     ]
 
+
 def _write_parquet_group(data_groups, batch_id, lane):
     """
     Write related datasets using one batch ID.
 
-    Temporary files are written first, then moved into place.
-    Existing output files are never overwritten.
+    Event data uses a fixed schema so optional event-specific
+    fields remain consistent across Parquet batches.
     """
 
     ensure_data_dir()
@@ -125,18 +144,27 @@ def _write_parquet_group(data_groups, batch_id, lane):
         if os.path.exists(filepath) or os.path.exists(temp_path):
             raise FileExistsError(filepath)
 
-        outputs.append((data, filepath, temp_path))
+        outputs.append((data, folder, filepath, temp_path))
 
     committed = []
 
     try:
-        # Prepare every dataset before publishing any of them.
-        for data, filepath, temp_path in outputs:
-            df = pd.DataFrame(data)
-            df.to_parquet(temp_path, index=False)
+        # Write all temporary datasets first.
+        for data, folder, filepath, temp_path in outputs:
 
-        # Move completed temporary files into their final locations.
-        for _, filepath, temp_path in outputs:
+            if folder == "events":
+                table = pa.Table.from_pylist(
+                    data,
+                    schema=EVENT_SCHEMA,
+                )
+                pq.write_table(table, temp_path)
+
+            else:
+                df = pd.DataFrame(data)
+                df.to_parquet(temp_path, index=False)
+
+        # Publish completed temporary files.
+        for _, _, filepath, temp_path in outputs:
             if os.path.exists(filepath):
                 raise FileExistsError(filepath)
 
@@ -144,8 +172,7 @@ def _write_parquet_group(data_groups, batch_id, lane):
             committed.append(filepath)
 
     except Exception:
-        # Clean up temporary and partially published files.
-        for _, _, temp_path in outputs:
+        for _, _, _, temp_path in outputs:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
 
@@ -155,7 +182,7 @@ def _write_parquet_group(data_groups, batch_id, lane):
 
         raise
 
-    for data, filepath, _ in outputs:
+    for data, _, filepath, _ in outputs:
         print(f"[{lane}] Saved {len(data)} rows -> {filepath}")
 
 

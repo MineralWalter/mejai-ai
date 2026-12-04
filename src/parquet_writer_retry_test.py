@@ -1,7 +1,7 @@
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
-
+import pyarrow as pa
 import pyarrow.parquet as pq
 import src.parquet_writer as writer
 
@@ -123,6 +123,65 @@ def run_tests():
             assert count_rows("snapshots") == 2
             assert count_rows("events") == 2
             print("PASS: partial timeline retry writes only missing events")
+
+            # Test 5: Event schema remains consistent when
+            # a batch contains only item-related events.
+
+            sparse_snapshots = [{
+                "match_id": "TEST_MATCH_3",
+                "timestamp": 0,
+                "participant_id": 1,
+            }]
+
+            sparse_events = [
+                {
+                    "match_id": "TEST_MATCH_3",
+                    "timestamp": 1000,
+                    "event_type": "ITEM_PURCHASED",
+                    "participant_id": 1,
+                    "item_id": 1001,
+                },
+                {
+                    "match_id": "TEST_MATCH_3",
+                    "timestamp": 2000,
+                    "event_type": "ITEM_UNDO",
+                    "participant_id": 1,
+                    "item_id": 1001,
+                    "before_item_id": 1001,
+                    "after_item_id": 0,
+                },
+            ]
+
+            writer.save_timeline_batch(
+                sparse_snapshots,
+                sparse_events,
+                4,
+                "sea",
+            )
+
+            event_path = (
+                Path(writer.DATA_DIR)
+                / "events"
+                / "sea_part_00004.parquet"
+            )
+
+            actual_schema = pq.read_schema(event_path)
+
+            assert actual_schema.names == writer.EVENT_SCHEMA.names
+
+            assert (
+                actual_schema.field("killer_id").type
+                == pa.float64()
+            )
+
+            assert (
+                actual_schema.field("assisting_ids").type
+                == pa.list_(pa.int64())
+            )
+
+            assert pq.read_table(event_path).num_rows == 2
+
+            print("PASS: sparse event batches retain the canonical schema")
 
             print("\nALL RETRY TESTS PASSED")
 
