@@ -1,64 +1,62 @@
-WITH checkpoint_regions AS (
-    SELECT DISTINCT
-        TRIM(puuid) AS puuid,
-        LOWER(TRIM(match_routing)) AS routing_region
-    FROM read_csv_auto(
-        'checkpoints/players_checkpoint.csv',
-        header = true,
-        all_varchar = true
-    )
-    WHERE puuid IS NOT NULL
+
+WITH normalized AS (
+    SELECT
+        NULLIF(TRIM(CAST(match_id AS VARCHAR)), '') AS match_id,
+        NULLIF(LOWER(TRIM(CAST(platform_id AS VARCHAR))), '') AS platform_id,
+        game_id,
+        game_version,
+        queue_id,
+        game_mode,
+        end_of_game_result
+    FROM matches
 ),
 
-observed_regions AS (
-    SELECT DISTINCT
-        p.puuid,
-        CASE
-            WHEN LOWER(m.platform_id) IN
-                ('vn2', 'sg2', 'tw2', 'oc1', 'ph2', 'th2')
-                THEN 'sea'
-            WHEN LOWER(m.platform_id) IN ('kr', 'jp1')
-                THEN 'asia'
-            WHEN LOWER(m.platform_id) IN
-                ('euw1', 'eun1', 'tr1', 'ru')
-                THEN 'europe'
-            WHEN LOWER(m.platform_id) IN
-                ('na1', 'br1', 'la1', 'la2')
-                THEN 'americas'
-            ELSE 'unknown'
-        END AS routing_region
-    FROM participants p
-    JOIN matches m USING (match_id)
-    WHERE p.puuid IS NOT NULL
-      AND m.platform_id IS NOT NULL
+audit AS (
+    SELECT
+        COUNT(*) AS total_rows,
+
+        COUNT(*) FILTER (
+            WHERE match_id IS NULL
+        ) AS missing_match_ids,
+
+        COUNT(DISTINCT match_id) AS distinct_match_ids,
+
+        COUNT(*) FILTER (
+            WHERE platform_id IS NULL
+        ) AS missing_platform_ids
+
+    FROM normalized
+),
+
+details AS (
+    SELECT
+        *,
+        COUNT(*) OVER (
+            PARTITION BY match_id
+        ) AS match_id_row_count
+    FROM normalized
 )
 
 SELECT
-    (SELECT COUNT(*) FROM checkpoint_regions)
-        AS checkpoint_region_pairs,
+    d.match_id,
+    d.platform_id,
+    d.game_id,
+    d.game_version,
+    d.queue_id,
+    d.game_mode,
+    d.end_of_game_result,
+    d.match_id_row_count,
 
-    (SELECT COUNT(*) FROM observed_regions)
-        AS observed_region_pairs,
+    a.total_rows,
+    a.missing_match_ids,
+    a.distinct_match_ids,
+    a.missing_platform_ids
 
-    (
-        SELECT COUNT(*)
-        FROM observed_regions o
-        JOIN checkpoint_regions c
-          USING (puuid, routing_region)
-    ) AS observed_pairs_in_checkpoint,
+FROM details d
+CROSS JOIN audit a
 
-    (
-        SELECT COUNT(*)
-        FROM observed_regions o
-        LEFT JOIN checkpoint_regions c
-          USING (puuid, routing_region)
-        WHERE c.puuid IS NULL
-    ) AS observed_pairs_missing_from_checkpoint,
+WHERE d.match_id IS NULL
+   OR d.platform_id IS NULL
+   OR d.match_id_row_count > 1
 
-    (
-        SELECT COUNT(*)
-        FROM checkpoint_regions c
-        LEFT JOIN observed_regions o
-          USING (puuid, routing_region)
-        WHERE o.puuid IS NULL
-    ) AS checkpoint_pairs_not_observed;
+ORDER BY d.match_id;
