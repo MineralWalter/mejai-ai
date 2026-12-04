@@ -98,7 +98,7 @@ The 80,821 eligible matches in the existing research cohort were played between 
 The Riot Match API `game_version` values represented in the cohort are:
 
 - `14.24.x`
-- `15.6.x`, `15.8.x`, and `15.10.x` to `15.20.x`
+- `15.6.x`, `15.8.x`, `15.10.x` to `15.12.x`, and `15.14.x` to `15.20.x`
 - `15.22.x` to `15.24.x`
 - `16.1.x` to `16.15.x`
 
