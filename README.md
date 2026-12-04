@@ -1,10 +1,10 @@
 # Analysing High-Risk, High-Reward Game Decisions Using Matched Game States
 
-An observational League of Legends data project examining whether **Mejai's Soulstealer** is mainly associated with already-winning game states, or whether positive matched win-rate differences also appear when the buyer's team is losing.
+This project looks at whether **Mejai's Soulstealer** is only bought in games where the player's team is already ahead, or whether purchases are also associated with higher win rates in closer or losing game states.
 
-The repository brings together the original research workflow and the data pipeline behind it: Riot API collection, timeline extraction, Parquet storage, PostgreSQL-based collection tracking, DuckDB queries, purchase-lifecycle reconstruction, feature engineering, matched observational analysis, and validation. A constrained local LLM is used for a small number of exploratory follow-up questions; Python validates each action and performs the calculations.
+It started as a League of Legends research project and has since grown to include the collection pipeline behind the analysis. The repository contains the Riot API workers, Parquet datasets, PostgreSQL job tracking, DuckDB queries, purchase-lifecycle reconstruction, feature engineering and matched analysis. I also use a small local language model to choose a limited number of follow-up analyses. The calculations themselves are handled in Python.
 
-The research cohort is defined by the project's historical match-selection criteria. Matches collected during later pipeline tests are not automatically part of the primary analysis just because they are present in the collection store.
+The main analysis uses a defined historical match cohort. Matches collected during later pipeline tests are not automatically included in that cohort.
 
 > **Important:** this is an observational study. Reported differences are associations within matched comparisons and should not be interpreted as causal effects of purchasing Mejai's Soulstealer.
 
@@ -13,25 +13,28 @@ The research cohort is defined by the project's historical match-selection crite
 ## Contents
 
 - [Project Overview](#project-overview)
-- [Data Engineering: PostgreSQL, Parquet and DuckDB](#data-engineering-postgresql-parquet-and-duckdb)
-- [Running the Collection Pipeline](#running-the-collection-pipeline)
-- [Querying Parquet with DuckDB](#querying-parquet-with-duckdb)
 - [Dataset](#dataset)
 - [Research Design](#research-design)
 - [Primary Matching Strategy](#primary-matching-strategy)
 - [Primary Results](#primary-results)
 - [Balance and Robustness](#balance-and-robustness)
-- [AI-Native Exploratory Analysis](#ai-native-exploratory-analysis)
+- [AI-Assisted Exploratory Analysis](#ai-assisted-exploratory-analysis)
 - [Exploratory Results](#exploratory-results)
 - [Interpretation](#interpretation)
 - [Limitations](#limitations)
 - [Repository Structure](#repository-structure)
 - [Installation](#installation)
 - [Data Collection and Processing](#data-collection-and-processing)
+  - [Collection Workers](#collection-workers)
+  - [PostgreSQL](#postgresql-collection-state-and-job-tracking)
+  - [Parquet](#parquet-match-and-timeline-datasets)
+  - [DuckDB](#duckdb-querying-parquet-files)
+  - [Running the Collection Pipeline](#running-the-collection-pipeline)
 - [Reproducing the Analysis](#reproducing-the-analysis)
 - [Tracked Outputs](#tracked-outputs)
-- [Tech Stack](#technical-stack)
-- [Takeaway](#final-takeaway)
+- [Technical Stack](#technical-stack)
+- [Final Takeaway](#final-takeaway)
+- [AI Usage](#ai-usage)
 
 ---
 
@@ -68,19 +71,9 @@ processing state          snapshots, events
                  bounded AI-guided exploration
 ```
 
-PostgreSQL is used to keep track of what the collection workers need to process. It does not store the large timeline event tables. Those remain in Parquet, which DuckDB can query directly.
+PostgreSQL tracks which players and matches the collection workers need to process. It stores identifiers and job status, not the large match and timeline datasets. Those are written to Parquet and queried with DuckDB.
 
-### Design principles
-
-The implementation is split into a few responsibilities:
-
-1. **Collection** — Python workers use the Riot API to discover match IDs and retrieve match and timeline data.
-2. **Operational state** — PostgreSQL tracks players, player-region discovery jobs, match IDs, processing status, attempts and leases.
-3. **Analytical storage** — PyArrow writes the larger match, participant, snapshot and event datasets to Parquet. DuckDB queries those files without loading the event data into PostgreSQL.
-4. **Research** — deterministic Python and SQL steps reconstruct purchase lifecycles, build features, create matched samples and validate the results.
-5. **Exploration** — a constrained local model can select from a small set of approved follow-up analyses after the primary analysis is complete.
-
-The collection system and the research cohort are related, but they are not interchangeable. A newly collected match still has to meet the research eligibility criteria before it can contribute to the primary results.
+The collection pipeline and the research dataset serve different purposes. A match can be successfully collected without qualifying for the historical research cohort, so new collection records are not automatically added to the analysis.
 
 ---
 
@@ -96,7 +89,7 @@ The collection system and the research cohort are related, but they are not inte
 | Reconstructed purchase lifecycles | 26,350 |
 | Primary eligible Mejai purchases | 25,416 |
 
-The collection strategy targeted **high-MMR Ranked Solo/Duo** games across multiple Riot servers: Vietnam, EU West, North America, Korea. Match discovery began from regional seed accounts and expanded through participant relationships with checkpointed collection state.
+The collection targeted **high-MMR Ranked Solo/Duo** games from Vietnam, EU West, North America and Korea. It started with seed accounts in each region, then used players found in collected matches to discover further matches. The crawler kept checkpointed state so collection could resume without starting over.
 
 ### Purchase lifecycle reconstruction
 
@@ -170,27 +163,27 @@ Strong game state
       +------> higher probability of winning
 ```
 
-A raw win-rate comparison would therefore mix the purchase with the conditions that made the purchase more likely.
+A raw win-rate comparison would mix the purchase itself with the game conditions that may have influenced the decision to buy it.
 
-Matching attempts to construct a more comparable non-purchase reference group on observed pre-purchase state. This reduces, but does not eliminate, confounding.
+The aim is to compare each purchase with non-purchase situations that had similar observed game states beforehand. This makes the groups more comparable, although it cannot account for factors that were not measured.
 
 ---
 
 ## Primary Matching Strategy
 
-The frozen primary design uses **variable-ratio matching with up to three controls per Mejai case**.
+The primary analysis uses **variable-ratio matching, with up to three controls for each Mejai purchase case**.
 
 ### Primary restrictions
 
-The final primary matcher includes:
+The matching process required:
 
-- same region;
-- same team position;
-- exact prior Dark Seal status;
-- a hard maximum current-gold gap of **750 gold**;
-- state and recent-event variables used for candidate ranking;
+- the same region;
+- the same team position;
+- the same prior Dark Seal status;
+- a maximum current-gold gap of **750 gold**;
+- game-state and recent-event variables to rank candidate controls;
 - up to **3 controls per case**; and
-- within-set control weights that sum to 1.
+- control weights within each matched set to sum to 1.
 
 ### Matched sample
 
@@ -218,7 +211,7 @@ matched risk difference
     - weighted control win rate
 ```
 
-The overall reported difference is the mean matched-set difference. This preserves the variable-ratio weighting design instead of allowing cases with more controls to dominate the estimate.
+The overall result is the average of the matched-set differences. Each set contributes one result, so cases with more controls do not automatically carry more weight.
 
 ---
 
@@ -240,7 +233,7 @@ Approximate 95% confidence interval for the matched-set difference:
 +3.43 pp to +4.72 pp
 ```
 
-The result is positive in the final matched sample, but remains an **observational association**.
+The matched sample shows a positive difference, but this is still an **observational association**, not evidence that the purchase caused the win.
 
 ### Team state
 
@@ -250,7 +243,7 @@ The result is positive in the final matched sample, but remains an **observation
 | Ahead | 13,983 | **+1.21 pp** |
 | Behind | 2,009 | **+8.28 pp** |
 
-The largest descriptive matched differences appear in **close** and **behind** team states rather than in the already-ahead group. What this means is that it argues against interpreting the entire observed Mejai association as a simple "already winning by a lot" pattern; it does **not** show that buying Mejai causes a comeback.
+The largest differences appear when the team was **close** or **behind**, rather than already ahead. This suggests the association is not limited to games where the buyer's team had a large lead. It does **not**, however, show that buying Mejai causes a comeback.
 
 ### Player state
 
@@ -260,7 +253,7 @@ The largest descriptive matched differences appear in **close** and **behind** t
 | Ahead | 13,610 | **+3.82 pp** |
 | Behind | 1,551 | **+2.75 pp** |
 
-The matched difference remains positive across all three player-state groups.
+The matched difference is positive in all three player-state groups.
 
 ### Purchase timing
 
@@ -270,7 +263,7 @@ The matched difference remains positive across all three player-state groups.
 | 15-25 minutes | 11,198 | **+4.31 pp** |
 | After 25 minutes | 5,429 | **+3.17 pp** |
 
-The positive matched association is not isolated to a single purchase-time window.
+The positive difference also appears across all three purchase-time windows.
 
 ---
 
@@ -304,7 +297,7 @@ Four numeric covariates retained larger standardized mean differences:
 | Player current gold | +0.260 |
 | Assists in previous 5 minutes | +0.207 |
 
-These residual imbalances are important limitations. The matched groups are not perfectly balanced on every measured feature.
+These are worth keeping in mind when interpreting the results: the matched groups are still different on some measured features.
 
 ### Sensitivity and robustness checks
 
@@ -320,11 +313,9 @@ The 1:1 robustness result is close to the primary variable-ratio estimate.
 
 ---
 
-## AI-Native Exploratory Analysis
+## AI-Assisted Exploratory Analysis
 
-The primary statistical analysis was completed and frozen **before** the AI-guided exploration.
-
-The AI component is deliberately constrained so that the model can direct a small exploratory workflow without becoming the statistical engine.
+I completed the primary analysis before running the exploratory AI step. The local model is used only to choose from a short list of follow-up analyses; it does not calculate the statistics or change the primary results.
 
 ### Local model
 
@@ -337,7 +328,7 @@ qwen3:4b-instruct
 
 ### Allowed analyses
 
-The model may choose only from:
+The model can choose from three analyses:
 
 ```text
 team_state × player_state
@@ -351,12 +342,7 @@ The maximum number of exploratory steps is:
 2
 ```
 
-The model can:
-
-1. inspect deterministic primary evidence;
-2. choose one approved joint subgroup analysis;
-3. receive the deterministic Python result; and
-4. choose one additional approved analysis or stop.
+The workflow is limited to two steps. The model reviews the existing results, chooses one of the allowed subgroup analyses, and receives the result calculated by Python. It can then choose one more analysis or stop.
 
 ### Guardrails
 
@@ -398,13 +384,13 @@ LLM chooses another approved question or stops
 Full audit trace saved
 ```
 
-This makes the project AI-native without allowing model-generated prose or calculations to replace the statistical pipeline.
+This keeps the model in a supporting role. The statistical results come from the Python analysis, not from model-generated calculations or explanations.
 
 ---
 
 ## Exploratory Results
 
-These results are **descriptive joint subgroup analyses**, not formal interaction or moderation tests.
+These tables break the matched results down by two variables at a time. They are descriptive analyses, not formal tests of interaction or moderation.
 
 Cells require at least **200 matched sets**.
 
@@ -444,7 +430,7 @@ Cell-level confidence intervals do **not** establish statistically significant d
 
 ## Interpretation
 
-The primary matched analysis does not support a purely simplistic interpretation of Mejai's Soulstealer as an item whose observed success is explained only by players purchasing it while already far ahead.
+The primary results suggest that the association between Mejai purchases and winning is not limited to games where the buyer's team was already far ahead.
 
 Overall:
 
@@ -460,9 +446,9 @@ Behind:  +8.28 pp
 Ahead:   +1.21 pp
 ```
 
-The exploratory joint subgroup analysis adds nuance by showing that several larger descriptive differences also occur in close or behind team states across different purchase windows.
+The exploratory tables show a similar pattern in several close and behind team-state groups, across different purchase-time windows. These comparisons are descriptive and should be interpreted cautiously.
 
-The appropriate conclusion is:
+Taken together, the results suggest that:
 
 > **Mejai purchases are positively associated with winning within the final matched sample, including in close and behind game-state strata.**
 
@@ -470,7 +456,7 @@ The project does **not** establish:
 
 > Buying Mejai causes a higher probability of winning.
 
-Unobserved player quality, champion-specific context, team composition, recall timing, decision context, and other factors may still influence both the purchase and final outcome.
+Other factors may still affect both the decision to buy Mejai and the match outcome. These could include player skill, champion and team composition, recall timing, or information about the game that is not captured in the dataset.
 
 ### Lifecycle outcomes
 
@@ -505,15 +491,15 @@ The strict primary design matches **82.59%** of eligible cases. Unmatched cases 
 
 ### High-MMR collection strategy
 
-The collection strategy targeted high-MMR Ranked Solo/Duo games, as players are likely to have more accurate itemization and decision-making. Results may not generalize directly to lower ranks, other queues, coordinated teams, or professional competition.
+The collection focused on high-MMR Ranked Solo/Duo games. The results may not apply in the same way to lower ranks, other queues, coordinated teams, or professional play.
 
 ### Exploratory subgroup selection
 
-The AI-guided subgroup analyses were selected after the primary results were available. They are exploratory rather than independently pre-specified confirmatory analyses.
+The model selected the subgroup analyses after the primary results were available. These follow-ups are exploratory; they were not specified in advance as confirmatory tests.
 
 ### No formal interaction test
 
-The joint subgroup tables are descriptive cross-stratified analyses. The project does not claim formal statistical interaction, moderation, or significant differences between subgroup cells.
+The subgroup tables compare descriptive results across combinations of variables. They do not test whether the differences between groups are statistically significant, and they should not be read as evidence of an interaction effect.
 
 ### Lifecycle is post-purchase
 
@@ -578,7 +564,7 @@ mejai-ai/
     Region-routing tests.
 ```
 
-The repository also contains focused tests alongside the database, API workers, Parquet writer and validation code.
+There are also tests alongside the database code, API workers, Parquet writer and validation modules.
 
 ---
 
@@ -604,7 +590,7 @@ py -m venv .venv
 pip install -r requirements.txt
 ```
 
-The requirements include the libraries used by the collection and analysis code, including Pandas, NumPy, PyArrow, DuckDB, Psycopg and the Ollama client.
+The requirements file lists the Python packages used by the project, including Pandas, NumPy, PyArrow, DuckDB, Psycopg and the Ollama client.
 
 ### 4. Configure local services
 
@@ -628,7 +614,7 @@ Keep `.env` local. It is ignored by Git and should not be committed.
 
 The SQL files under `sql/postgres/` contain the schema, subsequent schema changes and database tests. The current implementation uses the player-region model and separate match-processing states described below.
 
-The numbered SQL files include both migrations and tests, so they should not all be treated as setup scripts. In particular, `05_player_regions_migration.sql` replaces the earlier player table and deliberately stops if that table already contains records. Do not replay migrations against an existing populated database. The files ending in `_test.sql` and the schema smoke test are for checking behaviour, not for creating the production schema.
+These SQL files serve different purposes: some change the schema, while others test it. For example, `05_player_regions_migration.sql` replaces the earlier player table and stops if that table already contains records. It should not be run again against an existing populated database. The files ending in `_test.sql`, along with the schema smoke test, are tests rather than setup scripts.
 
 ### 6. Configure the local AI analyst
 
@@ -668,7 +654,7 @@ Crawler checkpoints live under:
 checkpoints/
 ```
 
-Both are ignored by version control. The historical collection is large, and reproducing the complete acquisition process is not required just to review or reproduce the research analysis.
+Neither folder is tracked in Git. The collected data is large, and the full crawl is not included in the repository. To rerun the research steps, the required local datasets and intermediate files need to be available under `data/`.
 
 ### Collection workers
 
@@ -678,7 +664,7 @@ The current queue-managed pipeline is run through `src.run_pipeline`. It has thr
 2. **Match data** — retrieves match metadata and participant information.
 3. **Timeline** — retrieves timeline frames and events.
 
-The workers are separate Python modules under `src/api/`. They can be run independently in bounded batches, which makes it possible to resume collection without starting the entire process again.
+Each stage has its own worker under `src/api/`. Jobs are processed in batches, and their status is stored in PostgreSQL so a later run can pick up work that is still pending or eligible for retry.
 
 ### PostgreSQL: collection state and job tracking
 
@@ -693,15 +679,15 @@ The main tables have distinct responsibilities:
 | `matches` | Discovered match IDs and their routing region. |
 | `match_processing` | Separate processing states for match data and timeline data. |
 
-The queue code in `src/database/queue.py` and `src/database/match_queue.py` handles job claiming, completion, failure and lease renewal. A job records its attempt count, next eligible retry time, last error and lease information.
+The queue functions in `src/database/queue.py` and `src/database/match_queue.py` handle claiming jobs, marking them complete, recording failures and renewing leases. For each job, PostgreSQL stores the attempt count, next retry time, last error and lease details.
 
-A few details are worth calling out:
+The main safeguards are:
 
-- Primary keys and conflict handling prevent the same player, player-region pair or match ID from being registered repeatedly.
+- Primary keys and conflict handling prevent duplicate player, player-region and match records.
 - Match-data and timeline jobs have independent statuses, so completing one stage does not automatically mark the other as complete.
-- Workers claim jobs using PostgreSQL row locking with `SKIP LOCKED`, allowing multiple workers to claim different jobs without selecting the same pending record.
-- Leases have expiry times and unique tokens. A worker must still hold the valid token to complete or fail a job, which helps prevent an older worker from overwriting the state of a job that has been reclaimed.
-- Failed jobs can be returned to the queue for another attempt, subject to the retry limit and delay.
+- Workers use PostgreSQL's `SKIP LOCKED` row locking when claiming jobs, so concurrent workers can take different jobs without claiming the same one.
+- Each lease has an expiry time and a unique token. A worker needs the current token to update the job, which prevents an old worker from changing the status after another worker has reclaimed it.
+- Failed jobs can be retried after a delay, up to the configured attempt limit.
 
 The pipeline status command reports the queue counts for a routing region:
 
@@ -709,7 +695,7 @@ The pipeline status command reports the queue counts for a routing region:
 py -m src.run_pipeline --region sea --status
 ```
 
-The status output is a view of job progress. It is not a measure of how many matches belong to the historical research sample.
+This reports the state of the collection queue. It does not tell you how many matches are eligible for the historical research sample.
 
 ### Parquet: match and timeline datasets
 
@@ -722,13 +708,13 @@ The larger extracted datasets are written as Parquet files using PyArrow. They a
 | `snapshots/` | Player game-state snapshots at timeline frames. |
 | `events/` | Timeline events such as purchases, kills and objectives. |
 
-This keeps the larger analytical data outside PostgreSQL while retaining a consistent columnar format for downstream processing.
+This leaves PostgreSQL to manage collection state and keeps the larger analytical tables in a format that can be read efficiently by the analysis code.
 
 ### DuckDB: querying Parquet files
 
-DuckDB provides a SQL layer over the Parquet datasets. It is separate from PostgreSQL and is used for analytical queries and audits, not for managing ingestion jobs.
+I use DuckDB for SQL queries over the Parquet datasets. It has a different job from PostgreSQL: DuckDB is for analysis and audits, while PostgreSQL tracks collection jobs.
 
-The connection and view setup live in `src/analysis/duckdb_client.py`. When a DuckDB connection is opened, the code creates views named:
+The connection setup is in `src/analysis/duckdb_client.py`. When the project opens a DuckDB connection, it creates views for the four Parquet datasets:
 
 ```text
 matches
@@ -737,15 +723,15 @@ snapshots
 events
 ```
 
-Each view reads the corresponding Parquet folder using `read_parquet()`. The views use `union_by_name = true` so files with the same logical dataset can be read even when columns are encountered in a different order.
+Each view reads all Parquet files in its folder with `read_parquet()`. I use `union_by_name = true` to handle files where the same columns appear in a different order.
 
-The SQL runner in `src/analysis/run_sql.py` executes a query file from the project root. For example:
+To run one of the SQL files, I use `src/analysis/run_sql.py` from the project root. For example:
 
 ```powershell
 py -m src.analysis.run_sql sql/duckdb/01_mejai_event_audit.sql
 ```
 
-The scripts under `sql/duckdb/` cover several tasks, including:
+The SQL files in `sql/duckdb/` are used for tasks such as:
 
 - auditing Mejai purchase, sale and undo events;
 - reconciling raw purchase events with reconstructed lifecycles;
@@ -753,11 +739,11 @@ The scripts under `sql/duckdb/` cover several tasks, including:
 - examining repeat purchases; and
 - checking checkpoint coverage and match-processing outputs.
 
-Some audit queries also read generated manifests, JSON files or checkpoint CSVs directly. Those inputs need to exist at the paths referenced in the SQL file before that query can run.
+A few of these queries also read generated manifests, JSON files or checkpoint CSVs. Those files need to be present at the paths used in the query.
 
 ### Running the collection pipeline
 
-The CLI supports bounded work by region. For example:
+The command-line interface lets me run a limited number of jobs for one region at a time. For example:
 
 ```powershell
 # Discover match IDs for up to 10 queued player-region jobs.
@@ -770,17 +756,15 @@ py -m src.run_pipeline --region sea --match-data 20 --timeline 20 --status --val
 py -m src.run_pipeline --region sea --status
 ```
 
-The validation options can validate the latest available batches, a specific batch, or a batch-number range. The default `--validate` mode checks the latest available batch for each stage; it does not mean that every historical Parquet file has been revalidated.
+The validation options can check the latest batch, one specific batch, or a range of batches. By default, `--validate` checks only the latest available batch for each stage. It does not recheck every Parquet file in the dataset.
 
-Discovery requests the most recent eligible matches available for each account when the request is made. It is an incremental collection mechanism, not a way to recreate an earlier historical crawl exactly. New matches still need to meet the research selection criteria before they can be included in the primary analysis.
+For each account, discovery requests the most recent eligible matches available at the time of the API call. This helps find new matches, but it does not reproduce an earlier crawl exactly. Any newly collected match still has to pass the research selection criteria before it can be used in the primary analysis.
 
 ---
 
 ## Reproducing the Analysis
 
-The analysis pipeline is modular. Generated intermediate datasets are expected under `data/`.
-
-A representative active run order is:
+The research steps are run separately, using intermediate files saved under `data/`. The main run order is:
 
 ### 1. Valid-match manifest
 
@@ -886,7 +870,7 @@ Deterministic output for the first AI-selected joint subgroup analysis.
 
 Deterministic output for the second AI-selected joint subgroup analysis.
 
-The deterministic CSV outputs are the authoritative exploratory evidence. Free-form model prose is not treated as statistical evidence.
+The CSV files contain the results used for interpretation. The model's free-form explanations are not treated as statistical evidence.
 
 ---
 
@@ -926,7 +910,7 @@ The deterministic CSV outputs are the authoritative exploratory evidence. Free-f
 - Bounded two-step exploratory loop
 - Auditable trace output
 
-Airflow is not currently part of the implementation. It remains a possible future orchestration layer rather than a tool used by the current pipeline.
+Airflow is not part of the current pipeline. I may add it later to coordinate the existing workers, but the collection stages are currently run through the Python command-line interface.
 
 ---
 
@@ -946,14 +930,14 @@ Behind team state:  +8.28 pp
 Ahead team state:   +1.21 pp
 ```
 
-These results suggest that Mejai's observed success is not explained solely by players purchasing it from already-dominant positions. In the matched sample, the largest descriptive win-rate differences instead appeared in close and behind team states, supporting a more nuanced interpretation than "Mejai only looks good because it is bought while already winning."
+The matched results are not limited to games where the buyer's team was already far ahead. The largest differences appear in close and behind team states. This gives a more qualified picture than simply saying that Mejai performs well because players buy it when they are winning.
 
-The bounded AI-guided exploratory analysis added further context by selecting cross-stratified follow-up analyses across game state and purchase timing. Those deterministic results showed similar patterns across several close and behind-state subgroups, while keeping the primary matched analysis unchanged.
+The exploratory analysis looked at combinations of game state and purchase timing. Several close and behind-state groups showed a similar pattern, but these follow-up results remain descriptive and did not change the primary analysis.
 
 The conclusion remains observational: matching improves comparability between purchase and non-purchase situations, but residual imbalance and unmeasured factors remain. The project therefore supports an association between Mejai purchases and higher win rates across multiple game states, rather than a causal claim that purchasing Mejai itself increases the probability of winning.
 
 ## AI Usage
 
-AI tools were used during development for code review, debugging, documentation support, and research discussion. Final methodological decisions, implementation, validation, and interpretation were reviewed and controlled by the author.
+I used AI tools during development for code review, debugging, documentation and research discussion. I reviewed the implementation and validation results, and made the final decisions about the research methods and how to interpret the findings.
 
-The project's local-LLM analyst is a separate, intentional component of the research workflow and is described in the AI-Native Exploratory Analysis section above.
+The local model used for the exploratory analysis is a separate part of the research workflow, described above.
