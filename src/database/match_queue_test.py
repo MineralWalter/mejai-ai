@@ -26,11 +26,10 @@ TEST_IDS = {
     "expired": "POSTGRES_QUEUE_TEST_EXPIRED",
     "data_retry": "POSTGRES_QUEUE_TEST_DATA_RETRY",
     "independent": "POSTGRES_QUEUE_TEST_INDEPENDENT",
+    "region_scope": "POSTGRES_QUEUE_TEST_REGION_SCOPE",
 }
 
 TEST_MATCH_IDS = list(TEST_IDS.values())
-
-TEST_REGIONS = ["sea", "asia", "europe", "americas"]
 
 
 def check(condition, message):
@@ -71,43 +70,30 @@ def get_processing_state(match_id):
 
 
 def prepare_test_records():
-    """
-    Create isolated synthetic matches.
-
-    Refuses to run if existing active match jobs are present.
-    This prevents the tests from accidentally claiming real work.
-    """
+    """Create isolated synthetic matches and refuse to run alongside active jobs."""
 
     with get_connection() as connection:
         with connection.cursor() as cursor:
 
-            # Do not run alongside real pending/in-progress work.
+            # Avoid accidentally claiming real work.
             cursor.execute(
                 """
                 SELECT
                     (
                         SELECT COUNT(*)
                         FROM matches
-                        WHERE expansion_status IN (
-                            'pending', 'in_progress'
-                        )
-                    ) AS active_expansion,
-
+                        WHERE expansion_status IN ('pending', 'in_progress')
+                    ),
                     (
                         SELECT COUNT(*)
                         FROM match_processing
-                        WHERE match_data_status IN (
-                            'pending', 'in_progress'
-                        )
-                    ) AS active_match_data,
-
+                        WHERE match_data_status IN ('pending', 'in_progress')
+                    ),
                     (
                         SELECT COUNT(*)
                         FROM match_processing
-                        WHERE timeline_status IN (
-                            'pending', 'in_progress'
-                        )
-                    ) AS active_timeline
+                        WHERE timeline_status IN ('pending', 'in_progress')
+                    )
                 """
             )
 
@@ -119,7 +105,7 @@ def prepare_test_records():
                     f"Refusing to run tests: {active_counts}"
                 )
 
-            # Do not overwrite existing test identities.
+            # Never overwrite existing synthetic records.
             cursor.execute(
                 """
                 SELECT COUNT(*)
@@ -129,7 +115,7 @@ def prepare_test_records():
                 (TEST_MATCH_IDS,),
             )
 
-            if cursor.fetchone()[0] != 0:
+            if cursor.fetchone()[0]:
                 raise RuntimeError(
                     "Synthetic match records already exist. "
                     "Clean them up before running the tests."
@@ -137,7 +123,7 @@ def prepare_test_records():
 
             expired_token = uuid4()
 
-            # Create four synthetic matches.
+            # Four functional test matches plus one regional-scope test.
             cursor.execute(
                 """
                 INSERT INTO matches (
@@ -150,13 +136,11 @@ def prepare_test_records():
                 )
                 VALUES
                     (%s, 'sea', 'pending', 0, NULL, NULL),
-
                     (%s, 'asia', 'in_progress', 1, %s,
                         CURRENT_TIMESTAMP - INTERVAL '1 minute'),
-
                     (%s, 'europe', 'legacy_unknown', 0, NULL, NULL),
-
-                    (%s, 'americas', 'legacy_unknown', 0, NULL, NULL)
+                    (%s, 'americas', 'legacy_unknown', 0, NULL, NULL),
+                    (%s, 'asia', 'pending', 5, NULL, NULL)
                 """,
                 (
                     TEST_IDS["expansion"],
@@ -164,10 +148,10 @@ def prepare_test_records():
                     expired_token,
                     TEST_IDS["data_retry"],
                     TEST_IDS["independent"],
+                    TEST_IDS["region_scope"],
                 ),
             )
 
-            # Create processing records for the last two matches.
             cursor.execute(
                 """
                 INSERT INTO match_processing (
@@ -177,12 +161,26 @@ def prepare_test_records():
                 )
                 VALUES
                     (%s, 'pending', 'legacy_unknown'),
+                    (%s, 'pending', 'pending'),
                     (%s, 'pending', 'pending')
                 """,
                 (
                     TEST_IDS["data_retry"],
                     TEST_IDS["independent"],
+                    TEST_IDS["region_scope"],
                 ),
+            )
+
+            # Make the Asia metadata and timeline jobs exhausted too.
+            cursor.execute(
+                """
+                UPDATE match_processing
+                SET
+                    match_data_attempts = 5,
+                    timeline_attempts = 5
+                WHERE match_id = %s
+                """,
+                (TEST_IDS["region_scope"],),
             )
 
     return expired_token
@@ -198,23 +196,12 @@ def test_expansion_concurrency():
         return claim_match_expansion("sea")
 
     with ThreadPoolExecutor(max_workers=2) as executor:
-        futures = [
-            executor.submit(worker)
-            for _ in range(2)
-        ]
-
+        futures = [executor.submit(worker) for _ in range(2)]
         results = [future.result() for future in futures]
 
-    claimed = [
-        result
-        for result in results
-        if result is not None
-    ]
+    claimed = [result for result in results if result is not None]
 
-    check(
-        len(claimed) == 1,
-        f"Expected one successful claim, got {len(claimed)}",
-    )
+    check(len(claimed) == 1, f"Expected one successful claim, got {len(claimed)}")
 
     record = claimed[0]
 
@@ -223,7 +210,16 @@ def test_expansion_concurrency():
         "Unexpected match was claimed",
     )
 
+    # A SEA worker must not modify the exhausted Asia job.
+    scope_state = get_expansion_state(TEST_IDS["region_scope"])
+
+    check(
+        scope_state[0] == "pending",
+        "SEA claim incorrectly changed the exhausted Asia expansion job",
+    )
+
     print("   PASS: only one worker claimed the expansion job")
+    print("   PASS: exhausted jobs in other regions were unchanged")
 
     return record
 
@@ -233,23 +229,17 @@ def test_expansion_retry_and_completion(record):
 
     match_id = record["match_id"]
     token = record["lease_token"]
-    stale_token = uuid4()
 
     check(
-        not complete_match_expansion(match_id, stale_token),
+        not complete_match_expansion(match_id, uuid4()),
         "Stale expansion token was accepted",
     )
 
     check(
-        renew_match_expansion_lease(
-            match_id,
-            token,
-            lease_seconds=300,
-        ),
+        renew_match_expansion_lease(match_id, token, lease_seconds=300),
         "Expansion lease renewal failed",
     )
 
-    # First attempt fails and returns to pending.
     check(
         fail_match_expansion(
             match_id,
@@ -266,21 +256,14 @@ def test_expansion_retry_and_completion(record):
     check(status == "pending", "Expansion did not return to pending")
     check(attempts == 1, "First expansion attempt count incorrect")
 
-    # Second attempt can complete.
-    second = claim_match_expansion(
-        "sea",
-        max_attempts=2,
-    )
+    second = claim_match_expansion("sea", max_attempts=2)
 
     check(second is not None, "Expansion retry claim failed")
     check(second["match_id"] == match_id, "Wrong expansion retry claimed")
     check(second["attempt_count"] == 2, "Expansion retry count incorrect")
 
     check(
-        complete_match_expansion(
-            match_id,
-            second["lease_token"],
-        ),
+        complete_match_expansion(match_id, second["lease_token"]),
         "Valid expansion completion failed",
     )
 
@@ -298,41 +281,20 @@ def test_expansion_retry_and_completion(record):
 def test_expired_expansion(old_token):
     print("\n3. Testing expired expansion recovery...")
 
-    record = claim_match_expansion(
-        "asia",
-        max_attempts=3,
-    )
+    record = claim_match_expansion("asia", max_attempts=3)
 
     check(record is not None, "Expired expansion was not reclaimed")
+    check(record["match_id"] == TEST_IDS["expired"], "Wrong match reclaimed")
+    check(record["attempt_count"] == 2, "Expansion attempt count incorrect")
+    check(record["lease_token"] != old_token, "Old lease token was retained")
 
     check(
-        record["match_id"] == TEST_IDS["expired"],
-        "Wrong expired match was reclaimed",
-    )
-
-    check(
-        record["attempt_count"] == 2,
-        "Expired expansion attempt count incorrect",
-    )
-
-    check(
-        record["lease_token"] != old_token,
-        "Expired expansion retained its old token",
-    )
-
-    check(
-        not complete_match_expansion(
-            record["match_id"],
-            old_token,
-        ),
+        not complete_match_expansion(record["match_id"], old_token),
         "Old expansion worker was incorrectly accepted",
     )
 
     check(
-        complete_match_expansion(
-            record["match_id"],
-            record["lease_token"],
-        ),
+        complete_match_expansion(record["match_id"], record["lease_token"]),
         "Reclaimed expansion could not be completed",
     )
 
@@ -344,27 +306,26 @@ def test_match_data_retry():
 
     match_id = TEST_IDS["data_retry"]
 
-    first = claim_match_data(
-        "europe",
-        max_attempts=2,
-    )
+    first = claim_match_data("europe", max_attempts=2)
 
     check(first is not None, "Match metadata claim failed")
     check(first["match_id"] == match_id, "Wrong metadata job claimed")
 
-    stale_token = uuid4()
+    # A Europe worker must not modify the exhausted Asia job.
+    scope_state = get_processing_state(TEST_IDS["region_scope"])
 
     check(
-        not complete_match_data(match_id, stale_token),
+        scope_state[0] == "pending",
+        "Europe claim incorrectly changed the exhausted Asia metadata job",
+    )
+
+    check(
+        not complete_match_data(match_id, uuid4()),
         "Stale metadata token was accepted",
     )
 
     check(
-        renew_match_data_lease(
-            match_id,
-            first["lease_token"],
-            lease_seconds=300,
-        ),
+        renew_match_data_lease(match_id, first["lease_token"], lease_seconds=300),
         "Metadata lease renewal failed",
     )
 
@@ -384,10 +345,7 @@ def test_match_data_retry():
     check(data_status == "pending", "Metadata did not return to pending")
     check(data_attempts == 1, "Metadata attempt count incorrect")
 
-    second = claim_match_data(
-        "europe",
-        max_attempts=2,
-    )
+    second = claim_match_data("europe", max_attempts=2)
 
     check(second is not None, "Metadata retry claim failed")
     check(second["match_id"] == match_id, "Wrong metadata retry claimed")
@@ -412,6 +370,7 @@ def test_match_data_retry():
     print("   PASS: stale metadata token rejected")
     print("   PASS: metadata lease renewal succeeded")
     print("   PASS: metadata retry and maximum attempts enforced")
+    print("   PASS: exhausted jobs in other regions were unchanged")
 
 
 def test_processing_stages_are_independent():
@@ -419,7 +378,6 @@ def test_processing_stages_are_independent():
 
     match_id = TEST_IDS["independent"]
 
-    # Claim metadata while the timeline remains pending.
     data = claim_match_data("americas")
 
     check(data is not None, "Metadata claim failed")
@@ -431,19 +389,12 @@ def test_processing_stages_are_independent():
     check(timeline_status == "pending", "Timeline changed unexpectedly")
 
     check(
-        renew_match_data_lease(
-            match_id,
-            data["lease_token"],
-            lease_seconds=300,
-        ),
+        renew_match_data_lease(match_id, data["lease_token"], lease_seconds=300),
         "Independent metadata lease renewal failed",
     )
 
     check(
-        complete_match_data(
-            match_id,
-            data["lease_token"],
-        ),
+        complete_match_data(match_id, data["lease_token"]),
         "Metadata completion failed",
     )
 
@@ -454,34 +405,34 @@ def test_processing_stages_are_independent():
 
     print("   PASS: metadata completed independently of timeline")
 
-    # Now claim the timeline.
     timeline = claim_timeline("americas")
 
     check(timeline is not None, "Timeline claim failed")
     check(timeline["match_id"] == match_id, "Wrong timeline job claimed")
+
+    # An Americas worker must not modify the exhausted Asia job.
+    scope_state = get_processing_state(TEST_IDS["region_scope"])
+
+    check(
+        scope_state[2] == "pending",
+        "Americas claim incorrectly changed the exhausted Asia timeline job",
+    )
 
     data_status, _, timeline_status, _ = get_processing_state(match_id)
 
     check(data_status == "completed", "Metadata status changed")
     check(timeline_status == "in_progress", "Timeline was not claimed")
 
-    stale_token = uuid4()
-
     check(
-        not complete_timeline(match_id, stale_token),
+        not complete_timeline(match_id, uuid4()),
         "Stale timeline token was accepted",
     )
 
     check(
-        renew_timeline_lease(
-            match_id,
-            timeline["lease_token"],
-            lease_seconds=300,
-        ),
+        renew_timeline_lease(match_id, timeline["lease_token"], lease_seconds=300),
         "Timeline lease renewal failed",
     )
 
-    # First timeline attempt fails.
     check(
         fail_timeline(
             match_id,
@@ -493,34 +444,27 @@ def test_processing_stages_are_independent():
         "First timeline failure update failed",
     )
 
-    data_status, _, timeline_status, timeline_attempts = (
-        get_processing_state(match_id)
+    data_status, _, timeline_status, timeline_attempts = get_processing_state(
+        match_id
     )
 
     check(data_status == "completed", "Timeline failure changed metadata")
     check(timeline_status == "pending", "Timeline did not return to pending")
     check(timeline_attempts == 1, "Timeline attempt count incorrect")
 
-    # Retry timeline and complete successfully.
-    second = claim_timeline(
-        "americas",
-        max_attempts=2,
-    )
+    second = claim_timeline("americas", max_attempts=2)
 
     check(second is not None, "Timeline retry claim failed")
     check(second["match_id"] == match_id, "Wrong timeline retry claimed")
     check(second["attempt_count"] == 2, "Timeline retry count incorrect")
 
     check(
-        complete_timeline(
-            match_id,
-            second["lease_token"],
-        ),
+        complete_timeline(match_id, second["lease_token"]),
         "Timeline completion failed",
     )
 
-    data_status, _, timeline_status, timeline_attempts = (
-        get_processing_state(match_id)
+    data_status, _, timeline_status, timeline_attempts = get_processing_state(
+        match_id
     )
 
     check(data_status == "completed", "Metadata status changed unexpectedly")
@@ -531,19 +475,14 @@ def test_processing_stages_are_independent():
     print("   PASS: timeline lease renewal succeeded")
     print("   PASS: timeline retry succeeded")
     print("   PASS: metadata and timeline states remained independent")
+    print("   PASS: exhausted jobs in other regions were unchanged")
 
 
 def neutralise_test_records():
-    """
-    Remove all synthetic records from active queues.
-
-    Records are left as legacy_unknown until manually deleted
-    using the postgres administrative account.
-    """
+    """Move synthetic records out of the active queues before manual deletion."""
 
     with get_connection() as connection:
         with connection.cursor() as cursor:
-
             cursor.execute(
                 """
                 UPDATE matches
