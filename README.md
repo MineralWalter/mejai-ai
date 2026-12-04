@@ -1,8 +1,10 @@
 # Analysing High-Risk, High-Reward Game Decisions Using Matched Game States
 
-An observational League of Legends data project examining whether **Mejai's Soulstealer** is mainly associated with already-winning game states,or whether positive matched win-rate differences also appear when the buyer's team is losing.
+An observational League of Legends data project examining whether **Mejai's Soulstealer** is mainly associated with already-winning game states, or whether positive matched win-rate differences also appear when the buyer's team is losing.
 
-This repository covers an AI-guided research workflow, combining a constrained LLM  with  Python analysis. It also includes data collection via Riot API, timeline extraction, purchase-lifecycle reconstruction, feature engineering, matched observational analysis, and balance and robustness validation. The LLM selects bounded exploratory follow-up questions from an approved statistical toolset, while Python validates actions and performs all numerical calculations.
+The repository brings together the original research workflow and the data pipeline behind it: Riot API collection, timeline extraction, Parquet storage, PostgreSQL-based collection tracking, DuckDB queries, purchase-lifecycle reconstruction, feature engineering, matched observational analysis, and validation. A constrained local LLM is used for a small number of exploratory follow-up questions; Python validates each action and performs the calculations.
+
+The research cohort is defined by the project's historical match-selection criteria. Matches collected during later pipeline tests are not automatically part of the primary analysis just because they are present in the collection store.
 
 > **Important:** this is an observational study. Reported differences are associations within matched comparisons and should not be interpreted as causal effects of purchasing Mejai's Soulstealer.
 
@@ -11,6 +13,9 @@ This repository covers an AI-guided research workflow, combining a constrained L
 ## Contents
 
 - [Project Overview](#project-overview)
+- [Data Engineering: PostgreSQL, Parquet and DuckDB](#data-engineering-postgresql-parquet-and-duckdb)
+- [Running the Collection Pipeline](#running-the-collection-pipeline)
+- [Querying Parquet with DuckDB](#querying-parquet-with-duckdb)
 - [Dataset](#dataset)
 - [Research Design](#research-design)
 - [Primary Matching Strategy](#primary-matching-strategy)
@@ -32,59 +37,51 @@ This repository covers an AI-guided research workflow, combining a constrained L
 
 ## Project Overview
 
-### End-to-end pipeline
+### Architecture
+
+The project keeps collection state separate from the larger analytical datasets:
 
 ```text
 Riot API
    |
    v
-Match discovery and collection
-   |
-   v
-Match + timeline extraction
-   |
-   v
-Parquet research tables
-   |
-   v
-Valid-match manifest
-   |
-   v
-Mejai event catalogue
-   |
-   v
-Purchase lifecycle reconstruction
-   |
-   v
-Case dataset + non-purchase candidate pool
-   |
-   v
-Purchase-time feature engineering
-   |
-   v
-Matched analysis
-   |
-   +--> balance diagnostics
-   +--> sensitivity / robustness analyses
-   |
-   v
-Deterministic outcome summaries
-   |
-   v
-Bounded local-LLM exploratory analyst
-   |
-   v
-Auditable exploratory CSVs + trace
+Python discovery and ingestion workers
+   |                         |
+   v                         v
+PostgreSQL                Parquet files
+players, matches,         matches, participants,
+processing state          snapshots, events
+   |                         |
+   |                         v
+   |                       DuckDB
+   |                       SQL views and audits
+   |                         |
+   +-------------------------+
+                             |
+                             v
+                 Historical research workflow
+                 lifecycle reconstruction,
+                 feature engineering and matching
+                             |
+                             v
+                 Deterministic results and
+                 bounded AI-guided exploration
 ```
+
+PostgreSQL is used to keep track of what the collection workers need to process. It does not store the large timeline event tables. Those remain in Parquet, which DuckDB can query directly.
 
 ### Design principles
 
-The final project has 4 phases:
+The implementation is split into a few responsibilities:
 
-1. **Data acquisition** — Riot API match and timeline collection.
-2. **Deterministic research pipeline** — event reconstruction, feature engineering, matching, validation, and outcome calculation.
-3. **AI-guided exploration** — a bounded local model chooses from a restricted set of follow-up analyses after the primary analysis is frozen.
-4. **Tracked evidence** — compact final CSV and text outputs under `reports/`
+1. **Collection** — Python workers use the Riot API to discover match IDs and retrieve match and timeline data.
+2. **Operational state** — PostgreSQL tracks players, player-region discovery jobs, match IDs, processing status, attempts and leases.
+3. **Analytical storage** — PyArrow writes the larger match, participant, snapshot and event datasets to Parquet. DuckDB queries those files without loading the event data into PostgreSQL.
+4. **Research** — deterministic Python and SQL steps reconstruct purchase lifecycles, build features, create matched samples and validate the results.
+5. **Exploration** — a constrained local model can select from a small set of approved follow-up analyses after the primary analysis is complete.
+
+The collection system and the research cohort are related, but they are not interchangeable. A newly collected match still has to meet the research eligibility criteria before it can contribute to the primary results.
+
 ---
 
 ## Dataset
@@ -526,78 +523,62 @@ The joint subgroup tables are descriptive cross-stratified analyses. The project
 
 ## Repository Structure
 
+The main parts of the repository are organised as follows:
+
 ```text
 mejai-ai/
 |
 |-- main.py
-|   Match-processing entry point for collected match IDs.
+|   Earlier batch-processing entry point retained from the original
+|   collection workflow.
 |
 |-- requirements.txt
-|   Python dependencies.
+|
+|-- sql/
+|   |-- postgres/
+|   |   Schema, migrations and database queue tests.
+|   |
+|   `-- duckdb/
+|       SQL audits and analyses over Parquet and generated research files.
 |
 |-- src/
-|   |
 |   |-- api/
-|   |   |-- crawler.py
-|   |   `-- riot_client.py
-|   |       Riot API discovery, routing, requests, and checkpoints.
+|   |   Riot API client, discovery worker, match-data worker,
+|   |   timeline worker and worker recovery tests.
+|   |
+|   |-- database/
+|   |   PostgreSQL connection, player and match queues,
+|   |   and pipeline status queries.
 |   |
 |   |-- extractors/
-|   |   |-- extract_match.py
-|   |   |-- extract_snapshots.py
-|   |   `-- extract_events.py
-|   |       Structured extraction from match and timeline responses.
-|   |
-|   |-- process_match.py
-|   |-- parquet_writer.py
-|   |
-|   |-- prepare/
-|   |   `-- build_valid_match_manifest.py
+|   |   Match, snapshot and event extraction.
 |   |
 |   |-- analysis/
-|   |   |-- mejai_events.py
-|   |   `-- reconstruct_mejai_events.py
+|   |   Mejai event reconstruction and DuckDB query utilities.
+|   |
+|   |-- prepare/
+|   |   Valid-match manifest generation.
 |   |
 |   |-- validation/
-|   |   |-- validate_data.py
-|   |   `-- validate_relationships.py
+|   |   Parquet validation and event-schema repair utilities.
 |   |
-|   `-- research/
-|       |-- config.py
-|       |-- utils.py
-|       |-- build_research_dataset.py
-|       |-- build_purchase_comparison.py
-|       |-- build_purchase_decision_features.py
-|       |-- build_matched_analysis_dataset.py
-|       |-- validate_dataset.py
-|       |-- validate_semantics.py
-|       |-- validate_matching_balance.py
-|       |
-|       `-- AI/
-|           |-- client.py
-|           |-- generate_report.py
-|           `-- analyst.py
+|   |-- research/
+|   |   Feature engineering, matched analysis, validation
+|   |   and the bounded local-LLM analyst.
+|   |
+|   |-- parquet_writer.py
+|   |-- process_match.py
+|   `-- run_pipeline.py
 |
 |-- reports/
-|   |
 |   |-- primary/
-|   |   |-- matching_balance_report.txt
-|   |   |-- matching_summary.csv
-|   |   |-- outcome_by_group.csv
-|   |   `-- outcome_summary.csv
-|   |
 |   `-- exploratory/
-|       |-- analyst_trace.json
-|       |-- step_1_team_state_by_purchase_time_group.csv
-|       `-- step_2_player_state_by_purchase_time_group.csv
 |
-`-- archive/
-    |-- legacy_preprocessing/
-    |-- diagnostics/
-    `-- experiments/
+`-- tests/
+    Region-routing tests.
 ```
 
-`archive/` preserves historical development work but is not part of the final active primary analysis.
+The repository also contains focused tests alongside the database, API workers, Parquet writer and validation code.
 
 ---
 
@@ -617,34 +598,39 @@ py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 ```
 
-### 3. Install dependencies
+### 3. Install Python dependencies
 
 ```powershell
 pip install -r requirements.txt
 ```
 
-Current Python dependencies:
+The requirements include the libraries used by the collection and analysis code, including Pandas, NumPy, PyArrow, DuckDB, Psycopg and the Ollama client.
 
-```text
-numpy
-pandas
-pyarrow
-requests
-python-dotenv
-ollama
-```
+### 4. Configure local services
 
-### 4. Configure Riot API access
-
-Create a local `.env` file:
+Create a local `.env` file in the project root. The collection code uses a Riot API key, and the PostgreSQL client reads the following connection settings:
 
 ```text
 RIOT_API_KEY=your_riot_api_key_here
+
+POSTGRES_HOST=localhost
+POSTGRES_PORT=5432
+POSTGRES_DB=mejai_research
+POSTGRES_USER=your_database_user
+POSTGRES_PASSWORD=your_database_password
 ```
 
-`.env` is ignored by Git and should not be committed.
+The database name and credentials should match a PostgreSQL database you have created locally. `POSTGRES_DB`, `POSTGRES_USER` and `POSTGRES_PASSWORD` are required by the connection code; host and port default to `localhost` and `5432`.
 
-### 5. Configure the local AI analyst
+Keep `.env` local. It is ignored by Git and should not be committed.
+
+### 5. PostgreSQL schema
+
+The SQL files under `sql/postgres/` contain the schema, subsequent schema changes and database tests. The current implementation uses the player-region model and separate match-processing states described below.
+
+The numbered SQL files include both migrations and tests, so they should not all be treated as setup scripts. In particular, `05_player_regions_migration.sql` replaces the earlier player table and deliberately stops if that table already contains records. Do not replay migrations against an existing populated database. The files ending in `_test.sql` and the schema smoke test are for checking behaviour, not for creating the production schema.
+
+### 6. Configure the local AI analyst
 
 The configured Ollama model is:
 
@@ -676,32 +662,73 @@ Generated data lives under:
 data/
 ```
 
-Crawler state lives under:
+Crawler checkpoints live under:
 
 ```text
 checkpoints/
 ```
 
-Both are ignored by version control.
+Both are ignored by version control. The historical collection is large, and reproducing the complete acquisition process is not required just to review or reproduce the research analysis.
 
-### Collection layer
+### Collection workers
 
-The collection pipeline works across Riot routing regions such as:
+The current queue-managed pipeline is run through `src.run_pipeline`. It has three processing stages:
 
-```text
-sea
-asia
-europe
-americas
+1. **Player discovery** — retrieves match IDs for queued player-region records.
+2. **Match data** — retrieves match metadata and participant information.
+3. **Timeline** — retrieves timeline frames and events.
+
+The workers are separate Python modules under `src/api/`. They can be run independently in bounded batches, which makes it possible to resume collection without starting the entire process again.
+
+### PostgreSQL: collection state and job tracking
+
+PostgreSQL is the operational store for the collection pipeline. It holds identifiers and processing metadata, rather than the large match and timeline payloads.
+
+The main tables have distinct responsibilities:
+
+| Table | What it tracks |
+| --- | --- |
+| `players` | Globally unique player PUUIDs. |
+| `player_regions` | A player's discovery status for each Riot routing region. |
+| `matches` | Discovered match IDs and their routing region. |
+| `match_processing` | Separate processing states for match data and timeline data. |
+
+The queue code in `src/database/queue.py` and `src/database/match_queue.py` handles job claiming, completion, failure and lease renewal. A job records its attempt count, next eligible retry time, last error and lease information.
+
+A few details are worth calling out:
+
+- Primary keys and conflict handling prevent the same player, player-region pair or match ID from being registered repeatedly.
+- Match-data and timeline jobs have independent statuses, so completing one stage does not automatically mark the other as complete.
+- Workers claim jobs using PostgreSQL row locking with `SKIP LOCKED`, allowing multiple workers to claim different jobs without selecting the same pending record.
+- Leases have expiry times and unique tokens. A worker must still hold the valid token to complete or fail a job, which helps prevent an older worker from overwriting the state of a job that has been reclaimed.
+- Failed jobs can be returned to the queue for another attempt, subject to the retry limit and delay.
+
+The pipeline status command reports the queue counts for a routing region:
+
+```powershell
+py -m src.run_pipeline --region sea --status
 ```
 
-Checkpointed state supports large API collection jobs. The historical collection stage produced the match IDs used by `main.py` for detailed match and timeline processing.
+The status output is a view of job progress. It is not a measure of how many matches belong to the historical research sample.
 
-Because the full collection is large and Riot API access is rate-limited, reproducing the complete acquisition stage is not necessary simply to review the research implementation.
+### Parquet: match and timeline datasets
 
-### Parquet layer
+The larger extracted datasets are written as Parquet files using PyArrow. They are separated into four folders:
 
-Processed data is separated into:
+| Folder | Contents |
+| --- | --- |
+| `matches/` | Match-level metadata. |
+| `participants/` | Participant-level match statistics. |
+| `snapshots/` | Player game-state snapshots at timeline frames. |
+| `events/` | Timeline events such as purchases, kills and objectives. |
+
+This keeps the larger analytical data outside PostgreSQL while retaining a consistent columnar format for downstream processing.
+
+### DuckDB: querying Parquet files
+
+DuckDB provides a SQL layer over the Parquet datasets. It is separate from PostgreSQL and is used for analytical queries and audits, not for managing ingestion jobs.
+
+The connection and view setup live in `src/analysis/duckdb_client.py`. When a DuckDB connection is opened, the code creates views named:
 
 ```text
 matches
@@ -710,7 +737,42 @@ snapshots
 events
 ```
 
-This keeps match-level metadata, participant information, game-state snapshots, and timeline events logically separated for downstream analysis.
+Each view reads the corresponding Parquet folder using `read_parquet()`. The views use `union_by_name = true` so files with the same logical dataset can be read even when columns are encountered in a different order.
+
+The SQL runner in `src/analysis/run_sql.py` executes a query file from the project root. For example:
+
+```powershell
+py -m src.analysis.run_sql sql/duckdb/01_mejai_event_audit.sql
+```
+
+The scripts under `sql/duckdb/` cover several tasks, including:
+
+- auditing Mejai purchase, sale and undo events;
+- reconciling raw purchase events with reconstructed lifecycles;
+- summarising lifecycle status and purchase timing;
+- examining repeat purchases; and
+- checking checkpoint coverage and match-processing outputs.
+
+Some audit queries also read generated manifests, JSON files or checkpoint CSVs directly. Those inputs need to exist at the paths referenced in the SQL file before that query can run.
+
+### Running the collection pipeline
+
+The CLI supports bounded work by region. For example:
+
+```powershell
+# Discover match IDs for up to 10 queued player-region jobs.
+py -m src.run_pipeline --region sea --discover 10 --status
+
+# Process up to 20 match-data jobs and 20 timeline jobs.
+py -m src.run_pipeline --region sea --match-data 20 --timeline 20 --status --validate
+
+# Check queue status without processing new jobs.
+py -m src.run_pipeline --region sea --status
+```
+
+The validation options can validate the latest available batches, a specific batch, or a batch-number range. The default `--validate` mode checks the latest available batch for each stage; it does not mean that every historical Parquet file has been revalidated.
+
+Discovery requests the most recent eligible matches available for each account when the request is made. It is an incremental collection mechanism, not a way to recreate an earlier historical crawl exactly. New matches still need to meet the research selection criteria before they can be included in the primary analysis.
 
 ---
 
@@ -834,35 +896,37 @@ The deterministic CSV outputs are the authoritative exploratory evidence. Free-f
 
 - Python
 - Riot Games API
-- `requests`
-- `python-dotenv`
-- checkpointed multi-region crawling
+- Requests
+- Python-dotenv
+- Checkpointed, multi-region collection
 
-### Data engineering
+### Data engineering and storage
 
-- Pandas
-- NumPy
-- PyArrow
-- Parquet
-- structured match, participant, snapshot, and event tables
+- PostgreSQL and Psycopg for player, match and processing metadata
+- PyArrow and Parquet for match, participant, snapshot and event datasets
+- DuckDB for SQL queries over Parquet and generated research outputs
+- Retry handling, job leases, duplicate prevention and processing-state tracking
 
 ### Statistical analysis
 
-- observational matched comparisons
-- variable-ratio matching
-- weighted within-set controls
-- standardized mean difference diagnostics
-- sensitivity and robustness specifications
-- deterministic subgroup analysis
+- Pandas and NumPy
+- Observational matched comparisons
+- Variable-ratio matching
+- Weighted within-set controls
+- Standardized mean difference diagnostics
+- Sensitivity and robustness specifications
+- Deterministic subgroup analysis
 
 ### AI integration
 
 - Ollama
 - Qwen3 4B Instruct
-- restricted JSON action protocol
-- deterministic Python execution
-- bounded two-step exploratory loop
-- auditable trace logging
+- Restricted JSON action protocol
+- Deterministic Python execution
+- Bounded two-step exploratory loop
+- Auditable trace output
+
+Airflow is not currently part of the implementation. It remains a possible future orchestration layer rather than a tool used by the current pipeline.
 
 ---
 
