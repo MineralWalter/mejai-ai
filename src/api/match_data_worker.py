@@ -1,4 +1,6 @@
 
+import logging
+
 from src.api.riot_client import infer_routing, stop_event
 from src.process_match import process_match_data
 
@@ -14,6 +16,8 @@ from src.parquet_writer import (
     save_match_data_batch,
 )
 
+
+logger = logging.getLogger(__name__)
 
 VALID_REGIONS = {"sea", "asia", "europe", "americas"}
 
@@ -106,11 +110,15 @@ def run_region(routing_region, batch_size=BATCH_SIZE):
     ):
         raise ValueError("batch_size must be a positive integer")
 
+    logger.info(
+        "Match-data worker started | region=%s | batch_size=%s",
+        routing_region,
+        batch_size,
+    )
+
     successful = []
     claimed_count = 0
     failed_count = 0
-
-    print(f"[{routing_region}] Starting match-data worker")
 
     # Claim and fetch matches one at a time.
     while claimed_count < batch_size and not stop_event.is_set():
@@ -145,20 +153,32 @@ def run_region(routing_region, batch_size=BATCH_SIZE):
 
             if fail_job(job, error):
                 failed_count += 1
-                print(f"[{routing_region}] Failed {match_id}: {error}")
+
+                logger.warning(
+                    "Match-data job failed | region=%s | "
+                    "match_id=%s | error=%s",
+                    routing_region,
+                    match_id,
+                    error,
+                )
             else:
-                print(
-                    f"[{routing_region}] Could not record failure "
-                    f"for {match_id}: lease no longer valid"
+                logger.warning(
+                    "Could not record match-data failure | "
+                    "region=%s | match_id=%s | lease lost",
+                    routing_region,
+                    match_id,
                 )
 
             if stop_event.is_set():
                 break
 
     if not successful:
-        print(
-            f"[{routing_region}] No successful match-data jobs | "
-            f"Claimed: {claimed_count}, Failed: {failed_count}"
+        logger.info(
+            "No successful match-data jobs | region=%s | "
+            "claimed=%s | failed=%s",
+            routing_region,
+            claimed_count,
+            failed_count,
         )
 
         return {
@@ -201,11 +221,21 @@ def run_region(routing_region, batch_size=BATCH_SIZE):
     except Exception as exc:
         error = f"Batch output failed: {type(exc).__name__}: {exc}"
 
-        print(f"[{routing_region}] {error}")
+        logger.exception(
+            "Match-data batch output failed | region=%s",
+            routing_region,
+        )
 
         for job, _ in successful:
             if fail_job(job, error):
                 failed_count += 1
+            else:
+                logger.warning(
+                    "Could not record batch failure | "
+                    "region=%s | match_id=%s | lease lost",
+                    routing_region,
+                    job["match_id"],
+                )
 
         return {
             "claimed": claimed_count,
@@ -223,17 +253,24 @@ def run_region(routing_region, batch_size=BATCH_SIZE):
         ):
             completed_count += 1
         else:
-            print(
-                f"[{routing_region}] Could not complete "
-                f"{job['match_id']}: lease no longer valid"
+            logger.warning(
+                "Could not complete match-data job | "
+                "region=%s | match_id=%s | lease lost",
+                routing_region,
+                job["match_id"],
             )
 
-    print(
-        f"[{routing_region}] Batch {batch_id} finished | "
-        f"Matches saved: {len(matches)} | "
-        f"Participants: {len(participants)} | "
-        f"Unique players: {player_count} | "
-        f"Jobs completed: {completed_count}"
+    logger.info(
+        "Match-data batch finished | region=%s | batch=%s | "
+        "matches=%s | participants=%s | unique_players=%s | "
+        "jobs_completed=%s | jobs_failed=%s",
+        routing_region,
+        batch_id,
+        len(matches),
+        len(participants),
+        player_count,
+        completed_count,
+        failed_count,
     )
 
     return {

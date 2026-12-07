@@ -1,24 +1,18 @@
-
+import logging
 import argparse
 import json
 import re
 from pathlib import Path
-
+from src.logging_config import configure_logging
 from src.database.pipeline_status import get_pipeline_status
 
 from src.api.riot_client import stop_event
 
-from src.api.discovery_worker import (
-    run_region as run_discovery,
-)
+from src.api.discovery_worker import run_region as run_discovery
 
-from src.api.match_data_worker import (
-    run_region as run_match_data,
-)
+from src.api.match_data_worker import run_region as run_match_data
 
-from src.api.timeline_worker import (
-    run_region as run_timeline,
-)
+from src.api.timeline_worker import run_region as run_timeline
 
 from src.parquet_writer import (
     DATA_DIR,
@@ -33,7 +27,7 @@ from src.validation.parquet_validator import (
 
 
 VALID_REGIONS = ["sea", "asia", "europe", "americas"]
-
+logger = logging.getLogger(__name__)
 
 def nonnegative_int(value):
     try:
@@ -324,8 +318,12 @@ def validate_batches(
 
 def main():
     args = parse_args()
+    configure_logging()
     region = args.region
-
+    logger.info(
+        "Pipeline command started | region=%s",
+        region,
+    )
     has_work = any([
         args.discover,
         args.match_data,

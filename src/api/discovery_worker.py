@@ -1,4 +1,6 @@
 
+import logging
+
 from src.api.riot_client import (
     get_match_ids,
     infer_routing,
@@ -13,6 +15,8 @@ from src.database.queue import (
     fail_player_region,
 )
 
+
+logger = logging.getLogger(__name__)
 
 VALID_REGIONS = {"sea", "asia", "europe", "americas"}
 
@@ -153,13 +157,18 @@ def process_one_player_region(routing_region):
         )
 
         if failed:
-            print(
-                f"[{routing_region}] Failed player {puuid[:8]}: {error}"
+            logger.warning(
+                "Player discovery failed | region=%s | player=%s | error=%s",
+                routing_region,
+                puuid[:8],
+                error,
             )
         else:
-            print(
-                f"[{routing_region}] Could not record failure for "
-                f"{puuid[:8]}: lease is no longer valid"
+            logger.warning(
+                "Could not record discovery failure | "
+                "region=%s | player=%s | lease lost",
+                routing_region,
+                puuid[:8],
             )
 
         return "failed"
@@ -171,15 +180,20 @@ def process_one_player_region(routing_region):
     )
 
     if not completed:
-        print(
-            f"[{routing_region}] Matches registered for {puuid[:8]}, "
-            "but the player lease was no longer valid"
+        logger.warning(
+            "Matches registered but player lease was lost | "
+            "region=%s | player=%s",
+            routing_region,
+            puuid[:8],
         )
         return "lease_lost"
 
-    print(
-        f"[{routing_region}] Completed {puuid[:8]} | "
-        f"{registered} match IDs registered"
+    logger.info(
+        "Player discovery completed | region=%s | player=%s | "
+        "match_ids_registered=%s",
+        routing_region,
+        puuid[:8],
+        registered,
     )
 
     return "completed"
@@ -202,15 +216,30 @@ def run_region(routing_region, max_jobs=1):
     ):
         raise ValueError("max_jobs must be a positive integer")
 
+    logger.info(
+        "Player discovery worker started | region=%s | max_jobs=%s",
+        routing_region,
+        max_jobs,
+    )
+
     processed = 0
 
     while processed < max_jobs and not stop_event.is_set():
         result = process_one_player_region(routing_region)
 
         if result is None:
-            print(f"[{routing_region}] No eligible player jobs")
+            logger.info(
+                "No eligible player discovery jobs | region=%s",
+                routing_region,
+            )
             break
 
         processed += 1
+
+    logger.info(
+        "Player discovery worker finished | region=%s | jobs_processed=%s",
+        routing_region,
+        processed,
+    )
 
     return processed

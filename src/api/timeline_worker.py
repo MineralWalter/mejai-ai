@@ -1,4 +1,6 @@
 
+import logging
+
 from src.api.riot_client import infer_routing, stop_event
 from src.process_match import process_timeline
 
@@ -13,6 +15,8 @@ from src.parquet_writer import (
     save_timeline_batch,
 )
 
+
+logger = logging.getLogger(__name__)
 
 VALID_REGIONS = {"sea", "asia", "europe", "americas"}
 
@@ -67,28 +71,45 @@ def process_claimed_job(job, routing_region):
             retry_delay_seconds=RETRY_DELAY_SECONDS,
         )
 
+        logger.exception(
+            "Timeline processing failed | region=%s | match_id=%s",
+            routing_region,
+            match_id,
+        )
+
         if failed:
-            print(f"[{routing_region}] Failed {match_id}: {error}")
+            logger.warning(
+                "Timeline failure recorded | region=%s | match_id=%s",
+                routing_region,
+                match_id,
+            )
             return "failed"
 
-        print(
-            f"[{routing_region}] Could not record failure for "
-            f"{match_id}: lease is no longer valid"
+        logger.warning(
+            "Could not record timeline failure | "
+            "region=%s | match_id=%s | lease lost",
+            routing_region,
+            match_id,
         )
         return "lease_lost"
 
     if complete_timeline(match_id, lease_token):
-        print(
-            f"[{routing_region}] Timeline completed {match_id} | "
-            f"Snapshots: {len(snapshots)} | "
-            f"Events: {len(events)} | "
-            f"Batch: {batch_id}"
+        logger.info(
+            "Timeline completed | region=%s | match_id=%s | "
+            "snapshots=%s | events=%s | batch=%s",
+            routing_region,
+            match_id,
+            len(snapshots),
+            len(events),
+            batch_id,
         )
         return "completed"
 
-    print(
-        f"[{routing_region}] Timeline saved for {match_id}, "
-        "but the job could not be completed: lease is no longer valid"
+    logger.warning(
+        "Timeline saved but job not completed | "
+        "region=%s | match_id=%s | lease lost",
+        routing_region,
+        match_id,
     )
     return "saved_lease_lost"
 
@@ -112,7 +133,11 @@ def run_region(routing_region, max_jobs=MAX_JOBS):
     failed_count = 0
     lease_lost_count = 0
 
-    print(f"[{routing_region}] Starting timeline worker")
+    logger.info(
+        "Timeline worker started | region=%s | max_jobs=%s",
+        routing_region,
+        max_jobs,
+    )
 
     while claimed_count < max_jobs and not stop_event.is_set():
 
@@ -123,7 +148,10 @@ def run_region(routing_region, max_jobs=MAX_JOBS):
         )
 
         if job is None:
-            print(f"[{routing_region}] No eligible timeline jobs")
+            logger.info(
+                "No eligible timeline jobs | region=%s",
+                routing_region,
+            )
             break
 
         claimed_count += 1
@@ -144,12 +172,15 @@ def run_region(routing_region, max_jobs=MAX_JOBS):
         else:
             lease_lost_count += 1
 
-    print(
-        f"[{routing_region}] Timeline worker finished | "
-        f"Claimed: {claimed_count} | "
-        f"Saved: {saved_count} | "
-        f"Completed: {completed_count} | "
-        f"Failed: {failed_count}"
+    logger.info(
+        "Timeline worker finished | region=%s | claimed=%s | "
+        "saved=%s | completed=%s | failed=%s | lease_lost=%s",
+        routing_region,
+        claimed_count,
+        saved_count,
+        completed_count,
+        failed_count,
+        lease_lost_count,
     )
 
     return {
