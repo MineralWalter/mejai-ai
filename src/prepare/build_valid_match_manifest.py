@@ -7,8 +7,17 @@ from src.research.config import PARQUET_DIR, VALID_MATCH_MANIFEST
 
 
 LANES = ["sea", "asia", "europe", "americas"]
+COHORT_START_UTC = pd.Timestamp("2025-01-01T00:00:00Z")
+COHORT_END_UTC = pd.Timestamp("2026-08-01T00:00:00Z")
 
-REQUIRED_MATCH_COLUMNS = ["match_id", "queue_id", "end_of_game_result"]
+COHORT_START_MS = int(COHORT_START_UTC.timestamp() * 1000)
+COHORT_END_MS = int(COHORT_END_UTC.timestamp() * 1000)
+REQUIRED_MATCH_COLUMNS = [
+    "match_id",
+    "queue_id",
+    "end_of_game_result",
+    "game_creation",
+]
 REQUIRED_PARTICIPANT_COLUMNS = ["match_id", "participant_id", "team_id", "win"]
 
 
@@ -132,7 +141,10 @@ def prepare_matches(matches: pd.DataFrame) -> pd.DataFrame:
     matches = matches.copy()
     matches["match_id"] = matches["match_id"].astype(str)
     matches["queue_id"] = pd.to_numeric(matches["queue_id"], errors="coerce")
-
+    matches["game_creation"] = pd.to_numeric(
+        matches["game_creation"],
+        errors="coerce",
+    )
     matches = (
         matches.sort_values("match_id")
         .drop_duplicates(subset=["match_id"], keep="last")
@@ -165,7 +177,10 @@ def prepare_participants(participants: pd.DataFrame) -> pd.DataFrame:
 
 def build_exclusion_reason(row: pd.Series) -> str | None:
     reasons = []
-
+    if pd.isna(row["game_creation"]):
+        reasons.append("missing_game_creation")
+    elif not row["in_cohort_window"]:
+        reasons.append("outside_cohort_window")
     if row["queue_id"] != 420:
         reasons.append("wrong_queue")
     if row["end_of_game_result"] != "GameComplete":
@@ -234,8 +249,17 @@ def build_lane_manifest(lane: str) -> pd.DataFrame:
     log("Collecting matches with events...")
     event_match_ids = collect_match_ids(table="events", lane=lane)
 
+
     # Build manifest
-    manifest = matches[["match_id", "queue_id", "end_of_game_result"]].copy()
+    manifest = matches[
+        ["match_id", "queue_id", "end_of_game_result", "game_creation"]
+    ].copy()
+
+    manifest["in_cohort_window"] = (
+        manifest["game_creation"].ge(COHORT_START_MS)
+        & manifest["game_creation"].lt(COHORT_END_MS)
+    ).fillna(False).astype(bool)
+
     manifest["storage_partition"] = lane
     manifest["participant_count"] = manifest["match_id"].map(participant_count).fillna(0).astype(int)
     manifest["winner_count"] = manifest["match_id"].map(winner_count).fillna(0).astype(int)
@@ -246,7 +270,8 @@ def build_lane_manifest(lane: str) -> pd.DataFrame:
     manifest["has_snapshots"] = manifest["match_id"].isin(snapshot_match_ids)
     manifest["has_events"] = manifest["match_id"].isin(event_match_ids)
     manifest["analysis_eligible"] = (
-        manifest["queue_id"].eq(420)
+        manifest["in_cohort_window"]
+        & manifest["queue_id"].eq(420)
         & manifest["end_of_game_result"].eq("GameComplete")
         & manifest["participant_count"].eq(10)
         & manifest["winner_count"].eq(5)
@@ -279,6 +304,8 @@ def validate_manifest(manifest: pd.DataFrame) -> None:
         "has_events",
         "analysis_eligible",
         "exclusion_reason",
+        "game_creation",
+        "in_cohort_window",
     }
 
     missing_columns = sorted(required_columns - set(manifest.columns))
@@ -309,6 +336,7 @@ def validate_manifest(manifest: pd.DataFrame) -> None:
         "invalid participant IDs": ~eligible["participant_ids_valid"],
         "missing snapshots": ~eligible["has_snapshots"],
         "missing events": ~eligible["has_events"],
+        "outside cohort window": ~eligible["in_cohort_window"],
     }
 
     failed = {name: int(mask.sum()) for name, mask in checks.items() if mask.any()}
@@ -316,6 +344,61 @@ def validate_manifest(manifest: pd.DataFrame) -> None:
     if failed:
         raise ValueError(f"Eligible manifest rows failed rules: " f"{failed}")
 
+def validate_existing_cohort(candidate: pd.DataFrame) -> None:
+    """
+    Prevent a manifest rebuild from silently changing the
+    established research-eligible match IDs.
+    """
+    if not VALID_MATCH_MANIFEST.exists():
+        log("[COHORT CHECK] No existing manifest available for comparison.")
+        return
+
+    existing = pd.read_parquet(
+        VALID_MATCH_MANIFEST,
+        engine="pyarrow",
+    )
+
+    required = {"match_id", "analysis_eligible"}
+    missing = required - set(existing.columns)
+
+    if missing:
+        raise ValueError(
+            f"Existing manifest cannot be used as a baseline: {sorted(missing)}"
+        )
+
+    existing_ids = set(
+        existing.loc[
+            existing["analysis_eligible"].fillna(False).astype(bool),
+            "match_id",
+        ].astype(str)
+    )
+
+    candidate_ids = set(
+        candidate.loc[
+            candidate["analysis_eligible"].fillna(False).astype(bool),
+            "match_id",
+        ].astype(str)
+    )
+
+    added = sorted(candidate_ids - existing_ids)
+    removed = sorted(existing_ids - candidate_ids)
+
+    if added or removed:
+        raise RuntimeError(
+            "\nRESEARCH COHORT CHANGE DETECTED.\n"
+            f"Previously eligible: {len(existing_ids):,}\n"
+            f"Newly eligible:       {len(candidate_ids):,}\n"
+            f"Added IDs:            {len(added):,}\n"
+            f"Removed IDs:          {len(removed):,}\n"
+            f"Added examples:       {added[:10]}\n"
+            f"Removed examples:     {removed[:10]}\n"
+            "The existing manifest has NOT been overwritten."
+        )
+
+    log(
+        f"[COHORT CHECK PASSED] "
+        f"All {len(existing_ids):,} existing eligible match IDs preserved."
+    )
 
 def print_summary(manifest: pd.DataFrame) -> None:
     log("")
@@ -414,6 +497,7 @@ def main() -> None:
     ).reset_index(drop=True)
 
     validate_manifest(manifest)
+    validate_existing_cohort(manifest)
     print_summary(manifest)
 
     VALID_MATCH_MANIFEST.parent.mkdir(parents=True, exist_ok=True)
