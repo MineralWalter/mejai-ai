@@ -4,7 +4,7 @@ This project looks at whether **Mejai's Soulstealer** is only bought in games wh
 
 It started as a League of Legends research project and has since grown to include the collection pipeline behind the analysis. The repository contains the Riot API workers, Parquet datasets, PostgreSQL job tracking, DuckDB queries, purchase-lifecycle reconstruction, feature engineering and matched analysis. I also use a small local language model to choose a limited number of follow-up analyses. The calculations themselves are handled in Python.
 
-The research results documented here use an eligible cohort of 80,821 matches. The match manifest is generated locally and is not tracked in Git. The current manifest builder checks queue, match completion, participant structure and timeline coverage, but it does not enforce a historical date or patch cutoff. Rebuilding it after collecting more matches can therefore change the cohort; the intended cohort boundary must be applied before rebuilding it.
+The research results documented here use a fixed cohort of **80,821 eligible matches**. The manifest is generated locally and is not tracked in Git. The builder now applies a UTC window from **1 January 2025 (inclusive) to 1 August 2026 (exclusive)** and compares the eligible match IDs with the existing manifest before replacing it. If the eligible set changes, the rebuild stops instead of silently changing the study. Keep the existing manifest in place: it is the baseline for that check. The current manifest contains 80,869 match rows, including 45 later-collected matches that are retained as ineligible because they fall outside the research window.
 
 > **Important:** this is an observational study. Reported differences are associations within matched comparisons and should not be interpreted as causal effects of purchasing Mejai's Soulstealer.
 
@@ -13,6 +13,8 @@ The research results documented here use an eligible cohort of 80,821 matches. T
 ## Contents
 
 - [Project Overview](#project-overview)
+- [Business Context and Possible Use](#business-context-and-possible-use)
+- [External Feedback](#external-feedback)
 - [Dataset](#dataset)
 - [Research Design](#research-design)
 - [Primary Matching Strategy](#primary-matching-strategy)
@@ -29,6 +31,7 @@ The research results documented here use an eligible cohort of 80,821 matches. T
   - [PostgreSQL](#postgresql-collection-state-and-job-tracking)
   - [Parquet](#parquet-match-and-timeline-datasets)
   - [DuckDB](#duckdb-querying-parquet-files)
+  - [Operational Logging](#operational-logging)
   - [Running the Collection Pipeline](#running-the-collection-pipeline)
 - [Reproducing the Analysis](#reproducing-the-analysis)
 - [Tracked Outputs](#tracked-outputs)
@@ -77,13 +80,46 @@ The collection pipeline and the research dataset serve different purposes. A mat
 
 ---
 
+## Business Context and Possible Use
+
+A possible stakeholder for this work is a **game balance or product analyst** investigating how players use a high-risk, high-reward item.
+
+The practical question is whether Mejai's Soulstealer purchases mainly happen after a team has already built a lead, or whether purchases also appear in close and losing game states. The matched analysis compares purchase situations with non-purchase situations that had similar observed game states before the decision.
+
+A balance analyst could use these findings to decide **where to investigate further**. For example, the close- and behind-state results may justify checking whether the pattern holds across patches, champions, player groups and other game conditions before drawing any balance conclusions. The results alone would not justify changing the item's price or strength: this is observational work, not a causal test.
+
+This is an illustrative use case, not a commissioned project. No game studio or balance team supplied requirements, reviewed the findings or made a decision based on them.
+
+### Results at a glance
+
+| Team state at purchase | Matched sets | Matched win-rate difference |
+| --- | ---: | ---: |
+| Close | 4,999 | **+10.42 pp** |
+| Behind | 2,009 | **+8.28 pp** |
+| Ahead | 13,983 | **+1.21 pp** |
+| **Overall** | **20,991** | **+4.08 pp** |
+
+The result is an average difference within the matched sample. It does not mean that buying Mejai increased an individual player's chance of winning by that amount. Also, 74,911 of the 80,821 eligible matches (92.7%) were played in July 2026, so the pooled result is weighted heavily toward that month.
+
+---
+
+## External Feedback
+
+I shared the project README and architecture with a senior data engineer and received informal feedback on the design. The discussion covered the separation between PostgreSQL job state and Parquet analytical data, the use of `SKIP LOCKED` and lease tokens for concurrent workers, independent match-data and timeline processing states, and the need to describe the results as associations rather than causal effects.
+
+That feedback helped shape the engineering documentation and prompted a closer look at orchestration, failure handling and how the project communicates its purpose. The cohort-protection check and operational logging are part of the subsequent work on the pipeline.
+
+This was an informal architecture discussion, **not a formal code review or an independent validation of the statistical analysis**. The project has primarily been developed independently, and external code review and feedback from an actual business stakeholder remain useful next steps.
+
+---
+
 ## Dataset
 
 ### Match-level scale
 
 | Stage | Count |
 | --- | ---: |
-| Matches in the original collection manifest | 80,824 |
+| Matches in the current collection manifest | 80,869 |
 | Eligible valid matches | 80,821 |
 | Reconstructed Mejai purchase events | 34,251 |
 | Reconstructed purchase lifecycles | 26,350 |
@@ -583,6 +619,9 @@ mejai-ai/
 |   |   Feature engineering, matched analysis, validation
 |   |   and the bounded local-LLM analyst.
 |   |
+|   |-- logging_config.py
+|   |   Console and rotating file logging for the collection pipeline.
+|   |
 |   |-- parquet_writer.py
 |   |-- process_match.py
 |   `-- run_pipeline.py
@@ -772,6 +811,20 @@ The SQL files in `sql/duckdb/` are used for tasks such as:
 
 A few of these queries also read generated manifests, JSON files or checkpoint CSVs. Those files need to be present at the paths used in the query.
 
+### Operational Logging
+
+The collection pipeline uses Python's built-in logging module for operational messages from the runner, workers and Riot API client.
+
+Logs are written to the console and to:
+
+```text
+data/logs/pipeline.log
+```
+
+The file handler rotates at 5 MB and keeps up to three backup files. The `data/` directory is excluded from Git, so local logs and generated data are not committed to the repository.
+
+The logs record worker starts and summaries, completed jobs and batches, retryable API errors, rate limits, failures and lease-loss situations. PostgreSQL remains the source of truth for job status, attempts and retry scheduling; the log is an operational record that helps explain what happened during a run. Some lower-level data-writing and validation messages still use console output.
+
 ### Running the collection pipeline
 
 The command-line interface lets me run a limited number of jobs for one region at a time. For example:
@@ -789,7 +842,7 @@ py -m src.run_pipeline --region sea --status
 
 The validation options can check the latest batch, one specific batch, or a range of batches. By default, `--validate` checks only the latest available batch for each stage. It does not recheck every Parquet file in the dataset.
 
-For each account, discovery requests the most recent eligible matches available at the time of the API call. This helps find new matches, but it does not reproduce an earlier crawl exactly. Any newly collected match still has to pass the research selection criteria before it can be used in the primary analysis.
+For each account, discovery requests the most recent eligible matches available at the time of the API call. This helps find new matches, but it does not reproduce an earlier crawl exactly. The research manifest separately enforces the fixed UTC window from 1 January 2025 (inclusive) to 1 August 2026 (exclusive), in addition to the queue, completion, participant and timeline checks. Matches collected outside that window remain available to the collection pipeline but are marked ineligible for this study.
 
 ---
 
@@ -802,6 +855,8 @@ The research steps are run separately, using intermediate files saved under `dat
 ```powershell
 py -m src.prepare.build_valid_match_manifest
 ```
+
+The builder applies the fixed UTC cohort window and compares the proposed eligible match IDs with the existing manifest before writing. Keep `data/validation/valid_match_manifest.parquet` in place when rebuilding: it acts as the baseline. If the eligible IDs differ, the builder stops and leaves the current manifest unchanged.
 
 ### 2. Mejai event catalogue
 
@@ -921,6 +976,7 @@ The CSV files contain the results used for interpretation. The model's free-form
 - PyArrow and Parquet for match, participant, snapshot and event datasets
 - DuckDB for SQL queries over Parquet and generated research outputs
 - Retry handling, job leases, duplicate prevention and processing-state tracking
+- Python logging with console output and rotating local log files
 
 ### Statistical analysis
 
@@ -941,7 +997,7 @@ The CSV files contain the results used for interpretation. The model's free-form
 - Bounded two-step exploratory loop
 - Auditable trace output
 
-Airflow is not part of the current pipeline. I may add it later to coordinate the existing workers, but the collection stages are currently run through the Python command-line interface.
+The collection stages are currently run through the Python command-line interface. A scheduler or cloud orchestration service is not part of the current implementation.
 
 ---
 
